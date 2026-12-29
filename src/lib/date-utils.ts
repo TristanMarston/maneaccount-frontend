@@ -55,7 +55,6 @@ export function calendarDateToLocal(date: Date | string): Date {
     return new Date(iso.slice(0, 10) + 'T00:00:00');
 }
 
-
 /**
  * For STORING a calendar-only date (Show.startDate, Show.endDate).
  * Normalizes any date to UTC midnight so it round-trips cleanly.
@@ -74,9 +73,7 @@ export function toCalendarDateUTC(date: Date | string): Date {
  * (positive for west, negative for east). If you're passing the browser's
  * getTimezoneOffset() directly, that convention is already handled here.
  */
-export function getUTCStartOfUserDay(
-    referenceUTC: Date = new Date(),
-): Date {
+export function getUTCStartOfUserDay(referenceUTC: Date = new Date()): Date {
     // Shift the UTC time into the user's local time
     const utcOffsetMinutes = -new Date().getTimezoneOffset();
     const localMs = referenceUTC.getTime() + utcOffsetMinutes * 60_000;
@@ -113,4 +110,21 @@ export function getUserWeekBoundsUTC(referenceUTC: Date = new Date()): [Date, Da
     const weekStart = new Date(dayStart.getTime() - dayOfWeek * 24 * 60 * 60_000);
     const weekEnd = new Date(weekStart.getTime() + 7 * 24 * 60 * 60_000);
     return [weekStart, weekEnd];
+}
+
+export const PAST_SHOW_DAYS = 14;
+
+/**
+ * Today as a stored calendar date (UTC midnight), on the server.
+ * The server runs in UTC, where US evenings are already tomorrow. Using Hawaii's date means
+ * a show never counts as over while it is still that day anywhere in the US.
+ */
+export function getServerCalendarToday(now: Date = new Date()): Date {
+    const hawaii = new Date(now.getTime() - 10 * 60 * 60_000);
+    return new Date(Date.UTC(hawaii.getUTCFullYear(), hawaii.getUTCMonth(), hawaii.getUTCDate()));
+}
+
+/** The oldest calendar date a forgotten show can still be added or requested for. */
+export function getEarliestPastShowDate(now: Date = new Date()): Date {
+    return new Date(getServerCalendarToday(now).getTime() - PAST_SHOW_DAYS * 24 * 60 * 60_000);
 }

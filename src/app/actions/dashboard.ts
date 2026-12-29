@@ -132,21 +132,26 @@ export async function getDashboardData(role: string) {
 
         if (!user) return { error: 'User not found' };
 
+        const unfinishedOrUnpaid = [
+            { status: { not: 'completed' } },
+            { assignments: { some: { paidAt: null, canceledAt: null } } },
+            { assignments: { some: { canceledAt: null, customCharges: { some: { paidAt: null } } } } },
+        ];
         let jobsWhereClause: any = {};
         if (role === 'barn') {
             jobsWhereClause = {
                 barnId: user.id,
-                OR: [{ status: { not: 'completed' } }, { assignments: { some: { paidAt: null, canceledAt: null } } }],
+                OR: unfinishedOrUnpaid,
             };
         } else if (role === 'braider') {
             jobsWhereClause = {
                 braiderId: user.id,
-                OR: [{ status: { not: 'completed' } }, { assignments: { some: { paidAt: null, canceledAt: null } } }],
+                OR: unfinishedOrUnpaid,
             };
         } else if (role === 'subcontractor') {
             jobsWhereClause = {
                 subcontractors: { some: { id: user.id } },
-                OR: [{ status: { not: 'completed' } }, { assignments: { some: { paidAt: null, canceledAt: null } } }],
+                OR: unfinishedOrUnpaid,
             };
         }
 

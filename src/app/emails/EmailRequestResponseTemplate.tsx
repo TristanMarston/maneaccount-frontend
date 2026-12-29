@@ -10,7 +10,7 @@ interface ManeAccountEmailProps {
 
 export const ManeAccountRequestResponseEmail = ({ message, connection, image, link, date }: ManeAccountEmailProps) => {
     const hasPeriod = message.indexOf('.') !== -1;
-    const accepted = message.indexOf('accepted') !== -1;
+    const accepted = message.indexOf('accepted') !== -1 || message.indexOf(' added ') !== -1;
     let name = '';
     let action = '';
     let show = '';
@@ -53,12 +53,12 @@ export const ManeAccountRequestResponseEmail = ({ message, connection, image, li
                     </Section>
 
                     <Section style={content}>
-                        <Heading style={h1}>{connection ? 'Invite Response' : 'Job Request Response'}</Heading>
+                        <Heading style={h1}>{connection ? 'Invite Response' : show ? 'Job Request Response' : 'Job Update'}</Heading>
                         <Img style={{ ...profileImage, border: image && image.length > 0 ? '2px solid #3f6559' : 'none' }} src={image || (accepted ? 'https://maneaccount.com/email-badge-check.png' : 'https://maneaccount.com/email-badge-user-x.png')}></Img>
 
                         <Text style={textBlock}>
-                            <Text style={bold}>{name}&nbsp;</Text>
-                            {connection ? (
+                            {name && <Text style={bold}>{name}&nbsp;</Text>}
+                            {connection || !show ? (
                                 <Text style={normal}>
                                     {action}
                                     {hasPeriod ? '' : '.'}

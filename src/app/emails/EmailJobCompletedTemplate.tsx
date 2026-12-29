@@ -1,45 +1,36 @@
 import { calendarDateToLocal } from '@/lib/date-utils';
+import { formatMoney, InvoiceHorse } from '@/lib/invoice';
+import type { InvoiceChange, InvoiceEmailKind } from '@/lib/invoice-emails';
 import { Body, Container, Head, Heading, Html, Preview, Section, Text, Button, Img, Hr, Link } from '@react-email/components';
 import { format } from 'date-fns-tz';
 import { Fragment } from 'react/jsx-runtime';
 
-interface ManeAccountEmailProps {
+export interface InvoiceEmailProps {
+    kind: InvoiceEmailKind;
     braiderName: string;
     showName: string;
-    horseName: string;
-    thanksMessage: string;
     isClient: boolean;
+    /** Set when the barn gets a copy about one client only. */
+    clientName?: string;
     image?: string;
+    thanksMessage: string;
     paymentInformation: { venmo?: string; zelle?: string };
-    serviceDetails: Record<
-        string,
-        {
-            horseName: {
-                showName: string;
-                barnName: string;
-            };
-            services: {
-                price: number;
-                name: string;
-                subCharge: boolean;
-            }[];
-            earnings: number;
-            client: any;
-        }[]
-    >[];
-    horseDetails: Record<
-        string,
-        Record<
-            string,
-            {
-                days: Date[];
-                price: number;
-            }
-        >
-    >;
-    horseExpenses?: Record<string, number>;
-    resend?: boolean;
+    horses: InvoiceHorse[];
+    additionalCharges: { name: string; amount: number; paid: boolean }[];
+    totals: { total: number; paid: number; due: number };
+    added: InvoiceChange[];
+    removed: InvoiceChange[];
 }
+
+const headings: Record<InvoiceEmailKind, string> = {
+    original: 'Services Completed',
+    updated: 'Updated Invoice',
+    additional: 'Additional Charges',
+    reminder: 'Payment Reminder',
+    correction: 'Updated Balance',
+};
+
+const PaidTag = ({ paid }: { paid: boolean }) => (paid ? <span style={{ color: '#538475', fontWeight: 'bold' }}> PAID</span> : null);
 
 const formatPhoneNumber = (value: string) => {
     if (!value) return value;
@@ -52,23 +43,38 @@ const formatPhoneNumber = (value: string) => {
     return `(${phoneNumber.slice(0, 3)}) ${phoneNumber.slice(3, 6)}-${phoneNumber.slice(6, 10)}`;
 };
 
-export const ManeAccountJobCompletedEmail = ({
+export const ManeAccountInvoiceEmail = ({
+    kind,
     braiderName,
     showName,
-    horseName,
     isClient,
+    clientName,
     image,
-    paymentInformation,
-    serviceDetails,
-    horseDetails,
-    horseExpenses,
     thanksMessage,
-    resend,
-}: ManeAccountEmailProps) => {
+    paymentInformation,
+    horses,
+    additionalCharges,
+    totals,
+    added,
+    removed,
+}: InvoiceEmailProps) => {
+    const intro = {
+        original: isClient ? 'has completed braiding services for you at' : 'has completed braiding services for your clients at',
+        updated: isClient ? 'has updated your braiding invoice for' : 'has updated the braiding invoice for your clients at',
+        additional: isClient ? 'has added charges to your braiding invoice for' : `has added charges for ${clientName ?? 'your horses'} at`,
+        reminder: isClient ? 'sent you a reminder about your braiding invoice for' : `sent a payment reminder for ${clientName ?? 'your horses'} at`,
+        correction: isClient ? 'has updated what you owe for' : `has updated what ${clientName ?? 'your barn'} owes for`,
+    }[kind];
+    const preview =
+        kind === 'original' ? `Services completed for ${isClient ? horses[0]?.showName : 'your horses'} at ${showName}` : `${headings[kind]} from ${braiderName} for ${showName}`;
+    const nothingDue = totals.due === 0;
+    // Full invoices lead with the total. Everything else is only about what is still owed.
+    const isFullInvoice = kind === 'original' || kind === 'updated';
+
     return (
         <Html>
             <Head />
-            <Preview>{`Services completed for ${horseName} at ${showName}`}</Preview>
+            <Preview>{preview}</Preview>
             <Body style={main}>
                 <Container style={container}>
                     <Section style={header}>
@@ -76,26 +82,29 @@ export const ManeAccountJobCompletedEmail = ({
                     </Section>
 
                     <Section style={content}>
-                        <Heading style={h1}>Services Completed</Heading>
+                        <Heading style={h1}>{headings[kind]}</Heading>
                         <Img style={{ ...profileImage, border: image ? '2px solid #3f6559' : 'none' }} src={image || 'https://maneaccount.com/email-badge-check.png'}></Img>
 
                         <Text style={textBlock}>
                             <Text style={{ ...bold, display: 'inline' }}>{braiderName}</Text>
-                            <Text style={{ ...normal, display: 'inline' }}>
-                                &nbsp;{isClient ? 'has completed braiding services for you at' : 'has completed braiding services for your clients at'}&nbsp;
-                            </Text>
+                            <Text style={{ ...normal, display: 'inline' }}>&nbsp;{intro}&nbsp;</Text>
                             <Text style={{ ...bold, display: 'inline' }}>{showName}.</Text>
                         </Text>
-                        {resend === true && (
-                            <>
-                                <br />
-                                <Text style={{ ...normal, fontSize: '16px' }}>
-                                    This is an updated invoice. You should have received an invoice previously with subject line: &quot;{isClient ? 'BRAIDING PAYMENT REQUIRED - ' : ''}
-                                    Services Completed: {showName}&quot; &ndash; please ignore the previous email and view the updated invoice below.
-                                </Text>
-                                <br />
-                                <br />
-                            </>
+                        {kind === 'updated' && (
+                            <Text style={notice}>This replaces any earlier invoice you received for this show. Please ignore the previous email and use the invoice below.</Text>
+                        )}
+                        {kind === 'additional' && isClient && (
+                            <Text style={notice}>These charges are new. Anything you already paid for is not included below, so you won&apos;t be paying for it twice.</Text>
+                        )}
+                        {removed.map((charge, i) => (
+                            <Text key={'removed' + i} style={notice}>{`${charge.name} (${formatMoney(charge.amount)}) has been removed.`}</Text>
+                        ))}
+                        {kind !== 'additional' &&
+                            added.map((charge, i) => <Text key={'added' + i} style={notice}>{`${charge.name} (${formatMoney(charge.amount)}) has been added.`}</Text>)}
+                        {kind === 'correction' && nothingDue && (
+                            <Text style={{ ...notice, fontWeight: 'bold' }}>
+                                {isClient ? 'You have no balance due for this show. No payment is needed.' : 'There is no balance due. No payment is needed.'}
+                            </Text>
                         )}
                         {thanksMessage && thanksMessage.length > 0 && (
                             <>
@@ -106,81 +115,59 @@ export const ManeAccountJobCompletedEmail = ({
                             </>
                         )}
 
-                        <Section style={detailsParent}>
-                            <Section style={detailsContainer}>
-                                <Text style={{ ...detailRow, fontSize: '20px', fontWeight: 'bold' }}>Horse-by-Week Breakdown of Completed Services:</Text>
-                                {horseDetails && (
-                                    <>
-                                        {Object.entries(horseDetails)
-                                            .sort(([aName], [bName]) => aName.split('/////')[0].localeCompare(bName.split('/////')[0]))
-                                            .map(([horseName, serviceDetails], i) => (
-                                                <Fragment key={horseName + i}>
-                                                    <Text
-                                                        style={{
-                                                            ...detailRow,
-                                                            fontWeight: 'bold',
-                                                            fontSize: '16px',
-                                                            marginTop: '12px',
-                                                            borderBottom: '1px solid #ccc',
-                                                            paddingBottom: '4px',
-                                                        }}
-                                                    >
-                                                        {horseName.split('/////')[0]}&nbsp;{horseName.split('/////')[1]}
-                                                    </Text>
-                                                    <div>
-                                                        <div style={{ marginBottom: '12px', paddingLeft: '12px', marginTop: '8px' }}>
-                                                            <ul style={{ padding: '0', margin: '4px 0' }}>
-                                                                {Object.entries(serviceDetails).map(([service, { days, price }], j) => (
-                                                                    <li key={j + service + price} style={{ fontSize: '14px', color: '#444', marginBottom: '2px' }}>
-                                                                        {service}&nbsp;-&nbsp;
-                                                                        {days.map((day, k) => (
-                                                                            <span key={k + day.getTime()}>
-                                                                                {format(calendarDateToLocal(day) || day, 'EEEE')}
-                                                                                {k === days.length - 1 ? '' : ', '}
-                                                                            </span>
-                                                                        ))}{' '}
-                                                                        ({new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(price)})
-                                                                    </li>
-                                                                ))}
-                                                                {horseExpenses !== undefined && horseExpenses[horseName] !== undefined && horseExpenses[horseName] > 0 && (
-                                                                    <li style={{ color: '#d97706', fontWeight: 'bold', fontSize: '14px', marginBottom: '2px' }}>
-                                                                        Expenses:{' '}
-                                                                        {new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(horseExpenses[horseName])}
-                                                                    </li>
-                                                                )}
-                                                            </ul>
-                                                            <p style={{ fontSize: '14px', color: '#444', margin: '8px 0 2px 0', fontWeight: 'bold' }}>
-                                                                Subtotal:{' '}
-                                                                {new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(
-                                                                    Object.entries(serviceDetails).reduce((acc, [service, { price }]) => acc + price, 0) +
-                                                                        (horseExpenses !== undefined && horseExpenses[horseName] !== undefined ? horseExpenses[horseName] : 0),
-                                                                )}
-                                                            </p>
-                                                        </div>
-                                                    </div>
-                                                </Fragment>
-                                            ))}
-                                    </>
-                                )}
+                        {(horses.length > 0 || additionalCharges.length > 0) && (
+                            <Section style={detailsParent}>
+                                <Section style={detailsContainer}>
+                                    {horses.length > 0 && (
+                                        <Text style={{ ...detailRow, fontSize: '20px', fontWeight: 'bold' }}>Horse-by-Week Breakdown of Completed Services:</Text>
+                                    )}
+                                    {horses.map((horse) => (
+                                        <Fragment key={horse.id}>
+                                            <Text style={sectionTitle}>{`${horse.showName} (${horse.barnName})`}</Text>
+                                            <div style={{ marginBottom: '12px', paddingLeft: '12px', marginTop: '8px' }}>
+                                                <ul style={{ padding: '0', margin: '4px 0' }}>
+                                                    {horse.services.map((service, i) => (
+                                                        <li key={'service' + i} style={{ fontSize: '14px', color: '#444', marginBottom: '2px' }}>
+                                                            {`${service.name} - ${service.days.map((day) => format(calendarDateToLocal(day), 'EEEE')).join(', ')} (${formatMoney(service.amount)})`}
+                                                            <PaidTag paid={service.paid} />
+                                                        </li>
+                                                    ))}
+                                                    {horse.expenses.map((expense, i) => (
+                                                        <li key={'expense' + i} style={expenseRow}>
+                                                            {`${expense.name}: ${formatMoney(expense.amount)}`}
+                                                            <PaidTag paid={expense.paid} />
+                                                        </li>
+                                                    ))}
+                                                </ul>
+                                                <p
+                                                    style={{ fontSize: '14px', color: '#444', margin: '8px 0 2px 0', fontWeight: 'bold' }}
+                                                >{`Subtotal: ${formatMoney(horse.subtotal)}`}</p>
+                                            </div>
+                                        </Fragment>
+                                    ))}
+                                    {additionalCharges.length > 0 && (
+                                        <>
+                                            <Text style={sectionTitle}>Additional Charges</Text>
+                                            <ul style={{ padding: '0', margin: '8px 0 12px 12px' }}>
+                                                {additionalCharges.map((charge, i) => (
+                                                    <li key={'charge' + i} style={expenseRow}>
+                                                        {`${charge.name}: ${formatMoney(charge.amount)}`}
+                                                        <PaidTag paid={charge.paid} />
+                                                    </li>
+                                                ))}
+                                            </ul>
+                                        </>
+                                    )}
 
-                                <Hr style={hr} />
-                                <Text style={{ ...detailRow, fontSize: '18px', fontWeight: 'bold', textAlign: 'left' }}>
-                                    Total: $
-                                    {serviceDetails
-                                        .reduce((total, dayRecord) => {
-                                            return (
-                                                total +
-                                                Object.values(dayRecord).reduce((dayTotal, horses) => {
-                                                    return dayTotal + horses.reduce((horseTotal, horse) => horseTotal + horse.earnings, 0);
-                                                }, 0)
-                                            );
-                                        }, 0)
-                                        .toFixed(2)}
-                                </Text>
+                                    <Hr style={hr} />
+                                    {isFullInvoice && <Text style={totalRow}>{`Total: ${formatMoney(totals.total)}`}</Text>}
+                                    {isFullInvoice && totals.paid > 0 && <Text style={totalRow}>{`Already Paid: ${formatMoney(totals.paid)}`}</Text>}
+                                    {(!isFullInvoice || totals.paid > 0) && <Text style={totalRow}>{`Amount Due: ${formatMoney(totals.due)}`}</Text>}
+                                </Section>
                             </Section>
-                        </Section>
+                        )}
 
-                        {paymentInformation.venmo || paymentInformation.zelle ? (
+                        {nothingDue ? null : paymentInformation.venmo || paymentInformation.zelle ? (
                             <Section>
                                 <Text style={{ ...bold, fontSize: '20px', margin: '8px 0 0 0' }}>
                                     {paymentInformation.venmo && paymentInformation.zelle ? 'Use one of the following payment methods:' : 'Use the following payment method:'}
@@ -200,7 +187,9 @@ export const ManeAccountJobCompletedEmail = ({
                                                 fontFamily: 'Figtree, Helvetica, HelveticaNeue, Verdana, sans-serif',
                                             }}
                                         >
-                                            <Text style={{ fontWeight: 'bold', color: '#3b82f6', marginBottom: '8px', fontSize: '24px', display: 'inline-block' }}>Venmo:&nbsp;</Text>
+                                            <Text style={{ fontWeight: 'bold', color: '#3b82f6', marginBottom: '8px', fontSize: '24px', display: 'inline-block' }}>
+                                                Venmo:&nbsp;
+                                            </Text>
                                             <Link href={paymentInformation.venmo} style={{ fontWeight: 'normal', color: '#3b82f6', fontSize: '24px', display: 'inline-block' }}>
                                                 @{paymentInformation.venmo.substring(paymentInformation.venmo.indexOf('/u/') + 3)}
                                             </Link>
@@ -219,7 +208,9 @@ export const ManeAccountJobCompletedEmail = ({
                                                 fontFamily: 'Figtree, Helvetica, HelveticaNeue, Verdana, sans-serif',
                                             }}
                                         >
-                                            <Text style={{ fontWeight: 'bold', color: '#a855f7', marginBottom: '8px', fontSize: '24px', display: 'inline-block' }}>Zelle:&nbsp;</Text>
+                                            <Text style={{ fontWeight: 'bold', color: '#a855f7', marginBottom: '8px', fontSize: '24px', display: 'inline-block' }}>
+                                                Zelle:&nbsp;
+                                            </Text>
                                             <Text style={{ fontWeight: 'normal', color: '#a855f7', fontSize: '24px', display: 'inline-block' }}>
                                                 {paymentInformation.zelle.indexOf('@') === -1 ? (
                                                     <span>{formatPhoneNumber(paymentInformation.zelle)}</span>
@@ -262,7 +253,7 @@ export const ManeAccountJobCompletedEmail = ({
     );
 };
 
-export default ManeAccountJobCompletedEmail;
+export default ManeAccountInvoiceEmail;
 
 const main = {
     backgroundColor: '#ffffff',
@@ -297,6 +288,14 @@ const detailsContainer = {
     textAlign: 'left' as const,
     fontFamily: 'Figtree, Helvetica, HelveticaNeue, Verdana, sans-serif',
     margin: '0 0 10px 0',
+};
+
+const notice = {
+    color: '#444',
+    fontSize: '16px',
+    lineHeight: '24px',
+    fontFamily: 'Figtree, Helvetica, HelveticaNeue, Verdana, sans-serif',
+    margin: '10px 0',
 };
 
 const imageStyle = {
@@ -379,6 +378,18 @@ const detailRow = {
     fontFamily: 'Figtree, Helvetica, HelveticaNeue, Verdana, sans-serif',
     margin: '4px 0',
 };
+
+const sectionTitle = {
+    ...detailRow,
+    fontWeight: 'bold',
+    marginTop: '12px',
+    borderBottom: '1px solid #ccc',
+    paddingBottom: '4px',
+};
+
+const expenseRow = { color: '#d97706', fontWeight: 'bold', fontSize: '14px', marginBottom: '2px' };
+
+const totalRow = { ...detailRow, fontSize: '18px', fontWeight: 'bold', textAlign: 'left' as const };
 
 const profileImage = {
     width: '125px',

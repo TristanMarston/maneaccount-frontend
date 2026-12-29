@@ -788,6 +788,7 @@ const Calendar = ({ role, userId, setSelectedPage }: { role: string; userId: str
                         refresh={() => loadShows(true)}
                         getNotesForDay={getNotesForDay}
                         setEditingNote={setEditingNote}
+                        onOpenInvoices={() => setSelectedPage('Invoices')}
                     />
                 )}
             </Modal>
@@ -1219,7 +1220,10 @@ const MonthView = ({
                             return (
                                 <div
                                     key={i}
-                                    className={cn('border-r border-b border-gray-50 p-2 relative transition-colors', !isSameMonth(day, monthStart) && 'bg-gray-50/80 text-gray-300')}
+                                    className={cn(
+                                        'border-r border-b border-gray-50 p-2 relative transition-colors',
+                                        !isSameMonth(day, monthStart) && 'bg-gray-50/80 text-gray-300',
+                                    )}
                                 >
                                     <span
                                         onClick={(e) => {

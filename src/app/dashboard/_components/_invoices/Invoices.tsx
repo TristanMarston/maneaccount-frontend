@@ -3,36 +3,10 @@
 import React, { useState, useEffect, useCallback, useRef, Fragment } from 'react';
 import Link from 'next/link';
 import Image from 'next/image';
-import {
-    Calendar,
-    CheckCircle2,
-    RefreshCcw,
-    TrendingUp,
-    ChevronDown,
-    ChevronUp,
-    ListFilter,
-    X,
-    Check,
-    QrCode,
-    User as UserIcon,
-    Share2,
-    Copy,
-    Smartphone,
-    ExternalLink,
-    CheckSquare,
-    BadgeDollarSign,
-    Loader2,
-    CalendarCheck,
-    CheckCircle,
-    MinusCircle,
-    Trash2,
-    DollarSign,
-    Loader,
-    Send,
-} from 'lucide-react';
+import { RefreshCcw, TrendingUp, ChevronDown, ChevronUp, ListFilter, X, QrCode, User as UserIcon, Share2, Copy, Smartphone, DollarSign, Loader, Send } from 'lucide-react';
 import QRCode from 'react-qr-code';
 import { cn } from '@/lib/utils';
-import { getJobs, markClientPaid, getEarningsHistory, markJobCompleted, removeCustomCharge, getJobById, addCustomCharge, getUserById } from '@/app/actions/jobs';
+import { getJobs, getEarningsHistory, markJobCompleted, removeCustomCharge, getJobById, addCustomCharge, getUserById } from '@/app/actions/jobs';
 import { useNotifications } from '@/app/NotificationContext';
 import { useAutoRefresh } from '@/hooks/useAutoRefresh';
 import { format } from 'date-fns-tz';
@@ -45,14 +19,17 @@ import { formatPhoneNumber } from '../_settings/Settings';
 import { failToast, successToast } from '@/app/context';
 import { Tab } from '../_braider/BraiderDashboard';
 import { calendarDateToLocal } from '@/lib/date-utils';
-import { InvoiceHistoryModal, CheckMarkedCompletedModal, AdjustResendModal } from './InvoiceModals';
+import { countHorses, formatMoney, getInvoiceItems, getTotals, isBillable, isWithinAdjustWindow } from '@/lib/invoice';
+import { InvoiceHistoryModal, CheckMarkedCompletedModal } from './InvoiceModals';
+import { AdjustResendModal } from './AdjustResendModal';
+import { FollowUpModal } from './FollowUpModal';
+import { InvoiceCard } from './InvoiceCard';
 
 const Invoices = ({ role, userId, setView, setSettingsOpen }: { role: string; userId: string; setView: (view: string) => void; setSettingsOpen: (page: Tab) => void }) => {
     const [jobs, setJobs] = useState<any[]>([]);
     const [loading, setLoading] = useState(true);
 
     // Modals
-    const [pendingModalOpen, setPendingModalOpen] = useState(false);
     const [earningsModalOpen, setEarningsModalOpen] = useState(false);
     const [showQRModal, setShowQRModal] = useState(false);
 
@@ -67,6 +44,7 @@ const Invoices = ({ role, userId, setView, setSettingsOpen }: { role: string; us
 
     const [checkMarkedCompleted, setCheckMarkedCompleted] = useState<{ open: boolean; id: string; assignments: any[] }>({ open: false, id: '', assignments: [] });
     const [adjustResend, setAdjustResend] = useState<{ open: boolean; job: any | null }>({ open: false, job: null });
+    const [followUp, setFollowUp] = useState<{ open: boolean; job: any | null; clientId: string | null }>({ open: false, job: null, clientId: null });
     const [exactTime, setExactTime] = useState(new Date());
 
     const [chargeModalOpen, setChargeModalOpen] = useState<{ open: boolean; adjustFn?: (id: string, name: string, amount: number) => void }>({ open: false });
@@ -130,11 +108,12 @@ const Invoices = ({ role, userId, setView, setSettingsOpen }: { role: string; us
     const handleMarkJobCompleted = async (jobID: string, thanksMessage: string, sendInvoiceTo: 'client' | 'barn' | 'both') => {
         const res = await markJobCompleted(jobID, sendInvoiceTo, thanksMessage);
         if (res.success) {
-            successToast('Invoice sent!');
+            if (res.failedEmails?.length) failToast(`Invoice saved, but we couldn't email ${res.failedEmails.join(', ')}`);
+            else successToast('Invoice sent!');
             setCheckMarkedCompleted((prev) => ({ ...prev, open: false }));
             refreshJobsFn(false);
         } else {
-            failToast('Failed to mark job as completed.');
+            failToast(res.error || 'Failed to mark job as completed.');
         }
     };
 
@@ -189,27 +168,20 @@ const Invoices = ({ role, userId, setView, setSettingsOpen }: { role: string; us
         );
     }
 
-    const allAssignments = jobs.filter((j) => j.invoiceSentAt).flatMap((j) => j.assignments.map((a: any) => ({ ...a, job: j })));
+    const { paid: totalEarned, due: pendingAmount } = getTotals(jobs.filter((j) => j.invoiceSentAt).flatMap((j) => getInvoiceItems(j.assignments)));
 
-    const getAssignmentCost = (a: any) => {
-        const servicesTotal = a.services
-            .filter((s: any) => !a.canceledServiceIds.includes(s.id) && (a.status === 'completed' || a.status === 'accepted') && !a.canceledAt)
-            .reduce((acc: number, s: any) => acc + s.priceUSD, 0);
-        const customTotal = a.customCharges.reduce((acc: number, c: any) => acc + c.amount, 0);
-        return servicesTotal + customTotal;
-    };
-
-    const paidAssignments = allAssignments.filter((a: any) => a.paidAt);
-    const unpaidAssignments = allAssignments.filter((a: any) => !a.paidAt);
-
-    const totalEarned = paidAssignments.reduce((acc, a) => acc + getAssignmentCost(a), 0);
-    const pendingAmount = unpaidAssignments.reduce((acc, a) => acc + getAssignmentCost(a), 0);
-
-    const jobsWithPending = jobs.filter((j) => j.status === 'completed' && j.assignments.some((a: any) => !a.paidAt && !a.canceledAt));
-
+    // An invoice is pending while anything on it is unpaid, including charges added after a client paid.
+    const hasUnpaidItems = (job: any) => getInvoiceItems(job.assignments).some((item) => !item.paidAt);
     const jobsUnderReview = jobs.filter((j) => j.status === 'reviewing');
+    const jobsWithPending = jobs.filter((j) => j.status === 'completed' && hasUnpaidItems(j));
+    const fullyPaidJobs = jobs.filter((j) => j.status === 'completed' && j.assignments.length > 0 && !hasUnpaidItems(j));
 
-    const fullyPaidJobs = jobs.filter((j) => j.status === 'completed' && j.assignments.length > 0 && j.assignments.every((a: any) => a.paidAt || a.canceledAt));
+    const handleAdjust = (job: any, clientId: string | null) => {
+        if (isWithinAdjustWindow(job)) {
+            setResendToClientId(clientId);
+            setAdjustResend({ open: true, job });
+        } else setFollowUp({ open: true, job, clientId });
+    };
 
     return (
         <>
@@ -299,6 +271,7 @@ const Invoices = ({ role, userId, setView, setSettingsOpen }: { role: string; us
                                 {jobsUnderReview
                                     .sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime())
                                     .map((job) => {
+                                        const horseCount = countHorses(job.assignments.filter(isBillable));
                                         const totalRevenue = job.assignments.reduce((acc: number, a: any) => {
                                             const servicesTotal = a.services
                                                 .filter((s: any) => !a.canceledServiceIds.includes(s.id) && (a.status === 'completed' || a.status === 'accepted') && !a.canceledAt)
@@ -308,7 +281,10 @@ const Invoices = ({ role, userId, setView, setSettingsOpen }: { role: string; us
                                         }, 0);
 
                                         return (
-                                            <div key={job.id} className={cn('bg-violet-50 min-w-0 rounded-[14px] border border-violet-100 shadow-sm overflow-hidden transition-all')}>
+                                            <div
+                                                key={job.id}
+                                                className={cn('bg-violet-50 min-w-0 rounded-[14px] border border-violet-100 shadow-sm overflow-hidden transition-all')}
+                                            >
                                                 <div
                                                     className='p-4 min-w-0 flex justify-between cursor-pointer flex-wrap flex-col items-start @min-[500px]/invoices:flex-row @min-[500px]/invoices:items-center gap-3 transition-all'
                                                     onClick={() => {
@@ -329,7 +305,8 @@ const Invoices = ({ role, userId, setView, setSettingsOpen }: { role: string; us
                                                         <div className='min-w-0 truncate'>
                                                             <h3 className='font-bold text-gray-900 truncate min-w-0'>{job.show.name}</h3>
                                                             <p className='text-xs text-gray-500'>
-                                                                {format(new Date(job.invoiceSentAt), 'MMM d, yyyy')} • {job.assignments.length} Horses
+                                                                {format(calendarDateToLocal(job.show.startDate), 'MMM d')} -{' '}
+                                                                {format(calendarDateToLocal(job.show.endDate), 'MMM d, yyyy')} • {horseCount} Horse{horseCount === 1 ? '' : 's'}
                                                             </p>
                                                         </div>
                                                     </div>
@@ -379,10 +356,9 @@ const Invoices = ({ role, userId, setView, setSettingsOpen }: { role: string; us
                                     .sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime())
                                     .map((job) => (
                                         <InvoiceCard
-                                            setInvoiceHistoryOpen={setInvoiceHistoryOpen}
-                                            setAdjustResend={setAdjustResend}
-                                            setResendToClientId={setResendToClientId}
                                             key={job.id}
+                                            onView={() => setInvoiceHistoryOpen({ open: true, job })}
+                                            onAdjust={(clientId) => handleAdjust(job, clientId)}
                                             job={job}
                                             onRefresh={() => refreshJobsFn(false)}
                                         />
@@ -414,10 +390,9 @@ const Invoices = ({ role, userId, setView, setSettingsOpen }: { role: string; us
                                             .sort((a, b) => new Date(b.invoiceSentAt).getTime() - new Date(a.invoiceSentAt).getTime())
                                             .map((job) => (
                                                 <InvoiceCard
-                                                    setInvoiceHistoryOpen={setInvoiceHistoryOpen}
-                                                    setAdjustResend={setAdjustResend}
-                                                    setResendToClientId={setResendToClientId}
                                                     key={job.id}
+                                                    onView={() => setInvoiceHistoryOpen({ open: true, job })}
+                                                    onAdjust={(clientId) => handleAdjust(job, clientId)}
                                                     job={job}
                                                     isHistory
                                                     onRefresh={() => refreshJobsFn(false)}
@@ -430,34 +405,6 @@ const Invoices = ({ role, userId, setView, setSettingsOpen }: { role: string; us
                     )}
                 </div>
             </div>
-            <Modal isOpen={pendingModalOpen} setIsOpen={setPendingModalOpen} className='max-w-2xl w-full p-6 rounded-[18px] primary-border-bold'>
-                <div className='font-figtree'>
-                    <div className='flex justify-between items-center mb-6'>
-                        <h2 className='text-3xl font-lusitana font-bold'>Pending Payments</h2>
-                        <button onClick={() => setPendingModalOpen(false)} className='p-2 hover:bg-gray-100 rounded-full'>
-                            <X className='w-6 h-6 text-gray-500' />
-                        </button>
-                    </div>
-                    <div className='max-h-[60vh] overflow-y-auto space-y-4 pr-2'>
-                        {unpaidAssignments.length === 0 && <p className='text-gray-500 text-center py-8'>No pending payments.</p>}
-                        {unpaidAssignments.map((a: any) => (
-                            <div key={a.id} className='bg-background border border-gray-200 p-4 rounded-xl flex justify-between items-center'>
-                                <div>
-                                    <div className='font-bold text-gray-900'>{a.job.show.name}</div>
-                                    <div className='text-sm text-gray-500'>
-                                        {a.horse.client?.name || 'Barn/No Client'} • {a.horse.showName}
-                                    </div>
-                                    <div className='text-xs text-gray-400 mt-1'>Invoiced: {format(new Date(a.job.createdAt), 'MMM d, yyyy')}</div>
-                                </div>
-                                <div className='text-right'>
-                                    <div className='font-bold text-amber-600'>{new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(getAssignmentCost(a))}</div>
-                                </div>
-                            </div>
-                        ))}
-                    </div>
-                </div>
-            </Modal>
-
             <Modal isOpen={showQRModal} setIsOpen={setShowQRModal} className='max-w-md w-full p-6 rounded-[18px] primary-border-bold overflow-hidden'>
                 {currentUser && <QRCodeModal user={currentUser} onClose={() => setShowQRModal(false)} setSettingsOpen={setSettingsOpen} />}
             </Modal>
@@ -486,22 +433,37 @@ const Invoices = ({ role, userId, setView, setSettingsOpen }: { role: string; us
                 closeOnOutsideClick={false}
                 className='max-w-3xl p-7 rounded-[18px] primary-border-bold relative @container/check-completed'
             >
-                <AdjustResendModal
-                    job={adjustResend.job}
-                    setJob={(job: any) => setAdjustResend((prev) => ({ ...prev, job }))}
-                    handleOpenAddChargeModal={handleOpenAddChargeModal}
-                    exactTime={exactTime}
-                    role={role}
-                    userId={userId}
-                    setSettingsOpen={setSettingsOpen || ((page: Tab) => {})}
-                    onClose={() => {
-                        setAdjustResend((prev) => ({ ...prev, open: false }));
-                        setResendToClientId(null);
-                    }}
-                    setConfirmCloseModal={setConfirmCloseModal}
-                    refresh={() => refreshJobsFn(true)}
-                    resendToClientId={resendToClientId}
-                />
+                {adjustResend.job && (
+                    <AdjustResendModal
+                        job={adjustResend.job}
+                        handleOpenAddChargeModal={handleOpenAddChargeModal}
+                        userId={userId}
+                        setSettingsOpen={setSettingsOpen || ((page: Tab) => {})}
+                        onClose={() => {
+                            setAdjustResend((prev) => ({ ...prev, open: false }));
+                            setResendToClientId(null);
+                        }}
+                        setConfirmCloseModal={setConfirmCloseModal}
+                        refresh={() => refreshJobsFn(false)}
+                        resendToClientId={resendToClientId}
+                    />
+                )}
+            </Modal>
+
+            <Modal
+                isOpen={followUp.open}
+                setIsOpen={(open: boolean) => setFollowUp((prev) => ({ ...prev, open }))}
+                closeOnOutsideClick={false}
+                className='max-w-2xl p-7 rounded-[18px] primary-border-bold relative @container/check-completed'
+            >
+                {followUp.job && (
+                    <FollowUpModal
+                        job={followUp.job}
+                        initialClientId={followUp.clientId}
+                        onClose={() => setFollowUp((prev) => ({ ...prev, open: false }))}
+                        refresh={() => refreshJobsFn(false)}
+                    />
+                )}
             </Modal>
 
             <Modal
@@ -509,7 +471,9 @@ const Invoices = ({ role, userId, setView, setSettingsOpen }: { role: string; us
                 setIsOpen={(open: boolean) => setInvoiceHistoryOpen((prev) => ({ ...prev, open }))}
                 className='max-w-3xl p-7 rounded-[18px] primary-border-bold relative @container/check-completed'
             >
-                {invoiceHistoryOpen.job && <InvoiceHistoryModal job={invoiceHistoryOpen.job} role={role} onClose={() => setInvoiceHistoryOpen((prev) => ({ ...prev, open: false }))} />}
+                {invoiceHistoryOpen.job && (
+                    <InvoiceHistoryModal job={invoiceHistoryOpen.job} role={role} onClose={() => setInvoiceHistoryOpen((prev) => ({ ...prev, open: false }))} />
+                )}
             </Modal>
 
             <Modal isOpen={chargeModalOpen.open} setIsOpen={() => setChargeModalOpen({ open: false })} className='max-w-md p-6 rounded-3xl primary-border-bold bg-white'>
@@ -595,198 +559,6 @@ const Invoices = ({ role, userId, setView, setSettingsOpen }: { role: string; us
                 </div>
             </Modal>
         </>
-    );
-};
-
-const InvoiceCard = ({
-    setInvoiceHistoryOpen,
-    setAdjustResend,
-    setResendToClientId,
-    job,
-    isHistory = false,
-    onRefresh,
-}: {
-    setInvoiceHistoryOpen: React.Dispatch<React.SetStateAction<{ open: boolean; job: any | null }>>;
-    setAdjustResend: React.Dispatch<React.SetStateAction<{ open: boolean; job: any }>>;
-    setResendToClientId: React.Dispatch<React.SetStateAction<string | null>>;
-    job: any;
-    isHistory?: boolean;
-    onRefresh: () => void;
-}) => {
-    const [assignmentsByClient, setAssignmentsByClient] = useState(
-        job.assignments.reduce((acc: any, a: any) => {
-            const clientId = a.horse.clientId || 'barn';
-            const clientName = a.horse.client?.name || 'Barn / No Client';
-
-            if (!acc[clientId]) {
-                acc[clientId] = {
-                    id: clientId,
-                    name: clientName,
-                    assignments: [],
-                    isPaid: true,
-                };
-            }
-            acc[clientId].assignments.push(a);
-            if (!a.paidAt) acc[clientId].isPaid = false;
-            return acc;
-        }, {}),
-    );
-
-    const [expanded, setExpanded] = useState(!isHistory);
-    const [loadingClient, setLoadingClient] = useState<string | null>(null);
-
-    const handleClientToggle = async (clientId: string, currentStatus: boolean, realClientId: string | null) => {
-        setLoadingClient(clientId);
-        const res = await markClientPaid(job.id, realClientId === 'barn' ? null : realClientId, !currentStatus);
-
-        if (res.success) {
-            setAssignmentsByClient({ ...assignmentsByClient, [clientId]: { ...assignmentsByClient[clientId], isPaid: !currentStatus } });
-            onRefresh();
-        } else {
-            failToast('Error updating payment status');
-        }
-
-        setLoadingClient(null);
-    };
-
-    const totalRevenue = job.assignments.reduce((acc: number, a: any) => {
-        const servicesTotal = a.services
-            .filter((s: any) => !a.canceledServiceIds.includes(s.id) && (a.status === 'completed' || a.status === 'accepted') && !a.canceledAt)
-            .reduce((acc: number, s: any) => acc + s.priceUSD, 0);
-        const customTotal = a.customCharges.reduce((acc: number, c: any) => acc + c.amount, 0);
-        return acc + servicesTotal + customTotal;
-    }, 0);
-
-    const clientsHavePaid = Object.values(assignmentsByClient).every((client: any) => client.isPaid);
-
-    return (
-        <div className={cn('bg-white rounded-[14px] border border-gray-100 shadow-sm overflow-hidden transition-all', isHistory ? 'opacity-70 hover:opacity-100' : '')}>
-            <div className='p-4 flex items-center justify-between cursor-pointer hover:bg-gray-50 bg-gray-50/50' onClick={() => setExpanded(!expanded)}>
-                <div className='flex gap-4 flex-wrap items-center'>
-                    <div
-                        className={cn(
-                            'w-24 h-12 rounded-[14px] font-bold font-figtree flex items-center justify-center shrink-0',
-                            isHistory ? 'bg-gray-100 text-gray-400' : 'bg-primary-extra-light border border-[#dae3de] text-primary-light',
-                        )}
-                    >
-                        {new Intl.NumberFormat('en-US', {
-                            style: 'currency',
-                            currency: 'USD',
-                        }).format(totalRevenue)}
-                    </div>
-                    <div>
-                        <h3 className='font-bold text-gray-900'>{job.show.name}</h3>
-                        <p className='text-xs text-gray-500'>
-                            {format(new Date(job.invoiceSentAt), 'MMM d, yyyy')} • {job.assignments.length} Horses
-                        </p>
-                    </div>
-                </div>
-                <motion.div
-                    className='text-gray-400 mr-2 bg-gray-100 p-1 rounded-full'
-                    initial={{ rotate: 0 }}
-                    animate={{ rotate: expanded ? 180 : 0 }}
-                    transition={{ type: 'spring', stiffness: 150 }}
-                >
-                    <ChevronUp />
-                </motion.div>
-            </div>
-
-            <AnimatePresence>
-                {expanded && (
-                    <motion.div
-                        initial={{ height: 0, opacity: 0 }}
-                        animate={{ height: 'auto', opacity: 1 }}
-                        exit={{ height: 0, opacity: 0 }}
-                        transition={{ ease: 'easeOut', duration: 0.3 }}
-                        className='border-t border-gray-100'
-                    >
-                        <div className='p-4 space-y-3'>
-                            <p className='text-xs font-bold text-gray-400 uppercase tracking-wider mb-2'>Mark Off Client Payments</p>
-
-                            {Object.values(assignmentsByClient)
-                                .sort((aGroup: any, bGroup: any) => aGroup.name.localeCompare(bGroup.name))
-                                .map((group: any) => {
-                                    const groupTotal = group.assignments.reduce((acc: number, a: any) => {
-                                        const servicesTotal = a.services
-                                            .filter((s: any) => !a.canceledServiceIds.includes(s.id) && (a.status === 'completed' || a.status === 'accepted') && !a.canceledAt)
-                                            .reduce((acc: number, s: any) => acc + s.priceUSD, 0);
-                                        const customTotal = a.customCharges.reduce((acc: number, c: any) => acc + c.amount, 0);
-                                        return acc + servicesTotal + customTotal;
-                                    }, 0);
-
-                                    if (groupTotal === 0) return null;
-
-                                    return (
-                                        <div key={group.id} className='flex items-center justify-between p-3 rounded-lg border border-gray-100 gap-2 flex-wrap'>
-                                            <div className='flex items-center gap-3 min-w-0'>
-                                                <button
-                                                    type='button'
-                                                    disabled={loadingClient === group.id}
-                                                    onClick={() => handleClientToggle(group.id, group.isPaid, group.id === 'barn' ? null : group.id)}
-                                                    className={cn(
-                                                        'min-w-5 h-5 rounded border flex items-center justify-center transition-all disabled:opacity-50 cursor-pointer hover:border-primary disabled:cursor-not-allowed',
-                                                        group.isPaid ? 'bg-primary border-primary text-white' : 'bg-white border-gray-300 text-white',
-                                                        loadingClient === group.id && !group.isPaid ? 'text-primary' : '',
-                                                    )}
-                                                >
-                                                    {loadingClient === group.id ? (
-                                                        <RefreshCcw className='w-3 h-3 animate-spin text-primary' />
-                                                    ) : (
-                                                        <CheckSquare size={14} strokeWidth={3} className='text-white' />
-                                                    )}
-                                                </button>
-                                                <div className='flex gap-3 items-center min-w-0'>
-                                                    <p className='font-semibold text-sm text-gray-900 truncate'>{group.name}</p>
-                                                    {!group.isPaid && (
-                                                        <div
-                                                            onClick={() => {
-                                                                setAdjustResend({ open: true, job });
-                                                                setResendToClientId(group.id);
-                                                            }}
-                                                            className='min-w-5 h-5 cursor-pointer hover:text-primary text-gray-400 rounded-full transition-all'
-                                                        >
-                                                            <Send className='w-full h-full' />
-                                                        </div>
-                                                    )}
-                                                </div>
-                                            </div>
-                                            <div className='font-bold text-gray-700'>{new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(groupTotal)}</div>
-                                        </div>
-                                    );
-                                })}
-
-                            <motion.div
-                                initial={clientsHavePaid ? { gridTemplateColumns: '1fr' } : { gridTemplateColumns: '1fr 1fr' }}
-                                animate={clientsHavePaid ? { gridTemplateColumns: '1fr' } : { gridTemplateColumns: '1fr 1fr' }}
-                                transition={{ delay: !clientsHavePaid ? 0 : 0.6 }}
-                                style={{ display: 'grid', gap: '12px', gridTemplateRows: '1fr' }}
-                            >
-                                <button
-                                    onClick={() => setInvoiceHistoryOpen({ open: true, job })}
-                                    className='font-figtree col-span-2 @min-[400px]/invoices:col-span-1 px-4 py-1.5 rounded-[10px] text-primary primary-border-hover bg-background flex justify-center font-semibold cursor-pointer w-full'
-                                >
-                                    View Invoice
-                                </button>
-                                <AnimatePresence>
-                                    {!clientsHavePaid && (
-                                        <motion.button
-                                            initial={{ opacity: 1, scale: 1 }}
-                                            animate={clientsHavePaid ? { opacity: 0, scale: 0 } : { opacity: 1, scale: 1 }}
-                                            exit={{ opacity: 0, scale: 0 }}
-                                            transition={{ duration: 0.5 }}
-                                            onClick={() => setAdjustResend({ open: true, job })}
-                                            className='font-figtree px-4 col-span-2 @min-[400px]/invoices:col-span-1 py-1.5 rounded-[10px] text-background primary-border-hover bg-primary-light flex justify-center font-semibold cursor-pointer w-full'
-                                        >
-                                            Adjust & Resend
-                                        </motion.button>
-                                    )}
-                                </AnimatePresence>
-                            </motion.div>
-                        </div>
-                    </motion.div>
-                )}
-            </AnimatePresence>
-        </div>
     );
 };
 
@@ -928,8 +700,8 @@ const QRCodeModal = ({ user, onClose, setSettingsOpen }: { user: any; onClose: (
 
                                         <div className='text-center text-gray-400 text-xs max-w-xs'>
                                             <p>
-                                                Ask the client to open their banking app and pay using Zelle with this {user.zelle === 'email' ? 'email' : 'number'}. If you would like
-                                                to switch to {user.zelle === 'email' ? 'a phone number' : 'your email'},{' '}
+                                                Ask the client to open their banking app and pay using Zelle with this {user.zelle === 'email' ? 'email' : 'number'}. If you would
+                                                like to switch to {user.zelle === 'email' ? 'a phone number' : 'your email'},{' '}
                                                 <span
                                                     className='text-primary hover:text-primary-light underline cursor-pointer transition-all'
                                                     onClick={() => {

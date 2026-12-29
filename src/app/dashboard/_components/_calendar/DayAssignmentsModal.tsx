@@ -26,12 +26,12 @@ import { horseHead } from '@lucide/lab';
 import { cn } from '@/lib/utils';
 import Image from 'next/image';
 import { formatPhoneNumber } from '../_settings/Settings';
-import { getHorses } from '@/app/actions/horses';
-import { addAssignmentsToJob } from '@/app/actions/jobs';
+import { addAssignmentsToJob, getHorsesForJob } from '@/app/actions/jobs';
 import { successToast, failToast } from '@/app/context';
 import Modal from '../../Modal';
 import { CalendarNote, Show } from './Calendar';
 import { calendarDateToLocal } from '@/lib/date-utils';
+import { AddedByBraiderTag, FollowUpCharges } from '../_invoices/FollowUpCharges';
 
 export const DayAssignmentsModal = ({
     jobs,
@@ -44,6 +44,7 @@ export const DayAssignmentsModal = ({
     refresh,
     getNotesForDay,
     setEditingNote,
+    onOpenInvoices,
 }: {
     jobs: Job[];
     date: Date;
@@ -55,8 +56,9 @@ export const DayAssignmentsModal = ({
     refresh: () => void;
     getNotesForDay: (day: Date) => CalendarNote[];
     setEditingNote: React.Dispatch<React.SetStateAction<CalendarNote | null>>;
+    onOpenInvoices: () => void;
 }) => {
-    const [showAddHorseModal, setShowAddHorseModal] = useState(false);
+    const [addingToJob, setAddingToJob] = useState<Job | null>(null);
     const [horsesRef, setHorsesRef] = useState<any[]>([]);
     const jobInfo = jobs.map((job) => {
         const dateAssignments = job.assignments.filter((a) => {
@@ -73,21 +75,22 @@ export const DayAssignmentsModal = ({
         }, {});
 
         const sortedClients = Object.entries(groupedAssignments).sort(([nameA], [nameB]) => nameA.localeCompare(nameB));
-        const canAddHorse = role === 'barn' && !job.invoiceSentAt;
-
-        return { sortedClients, canAddHorse, barn: job.barn.name };
+        return { sortedClients, barn: job.barn.name };
     });
 
     const displayNote = role === 'braider' ? (getNotesForDay(date).length > 0 ? getNotesForDay(date)[0] : null) : null;
 
-    useEffect(() => {
-        const fetchHorses = async () => {
-            const result = await getHorses(userId);
-            if (result) setHorsesRef(result);
-        };
+    // A braider can have several barns at one show, and a day can list the same job twice.
+    const uniqueJobs = jobs.filter((job, i) => jobs.findIndex((j) => j.id === job.id) === i);
+    const jobsToAddTo = uniqueJobs.filter((job) => !job.invoiceSentAt && (role === 'barn' || (role === 'braider' && job.status === 'submitted')));
+    const sentJobs = role === 'braider' ? uniqueJobs.filter((job) => job.invoiceSentAt) : [];
+    const otherParty = (job: Job) => (role === 'braider' ? job.barn.name : job.braider.name);
 
-        if (showAddHorseModal) fetchHorses();
-    }, [showAddHorseModal, userEmail]);
+    useEffect(() => {
+        if (!addingToJob) return;
+        setHorsesRef([]);
+        getHorsesForJob(addingToJob.id).then(setHorsesRef);
+    }, [addingToJob]);
 
     return (
         <div className='bg-white w-full max-w-2xl overflow-hidden rounded-[18px] max-h-[90dvh] overflow-y-auto font-figtree flex flex-col'>
@@ -193,6 +196,7 @@ export const DayAssignmentsModal = ({
                                             </div>
                                         </div>
 
+                                        <FollowUpCharges assignments={assignments} />
                                         <div className='grid gap-3 font-figtree'>
                                             {assignments.map((assignment: any) => {
                                                 const activeServices = assignment.services.filter((s: any) => !assignment.canceledServiceIds.includes(s.id));
@@ -226,6 +230,7 @@ export const DayAssignmentsModal = ({
                                                                 <div className='min-w-0'>
                                                                     <p className='font-bold text-gray-900 truncate'>{assignment.horse.barnName}</p>
                                                                     <p className='text-xs text-gray-500 italic truncate'>{assignment.horse.showName}</p>
+                                                                    {assignment.addedByBraider && <AddedByBraiderTag />}
                                                                 </div>
                                                             </div>
                                                             {isComplete ? <BadgeCheck className='text-primary-light w-8 h-8' strokeWidth={2.25} /> : <></>}
@@ -268,17 +273,19 @@ export const DayAssignmentsModal = ({
                                                                     </span>
                                                                 </div>
                                                             ))}
-                                                            {assignment.customCharges?.map((charge: any) => (
-                                                                <div key={charge.id} className='flex justify-between text-sm font-bold text-amber-700'>
-                                                                    <span className='flex items-center gap-1'>
-                                                                        <PlusCircle className='w-4 h-4' />
-                                                                        <span>{charge.name}</span>
-                                                                    </span>
-                                                                    <span className='font-bold'>
-                                                                        {new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(charge.amount)}
-                                                                    </span>
-                                                                </div>
-                                                            ))}
+                                                            {assignment.customCharges
+                                                                ?.filter((charge: any) => !charge.isFollowUp)
+                                                                .map((charge: any) => (
+                                                                    <div key={charge.id} className='flex justify-between text-sm font-bold text-amber-700'>
+                                                                        <span className='flex items-center gap-1'>
+                                                                            <PlusCircle className='w-4 h-4' />
+                                                                            <span>{charge.name}</span>
+                                                                        </span>
+                                                                        <span className='font-bold'>
+                                                                            {new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(charge.amount)}
+                                                                        </span>
+                                                                    </div>
+                                                                ))}
                                                         </div>
                                                     </div>
                                                 );
@@ -292,30 +299,47 @@ export const DayAssignmentsModal = ({
                 })}
             </div>
 
-            {jobInfo[0].canAddHorse && (
-                <div className='p-4 border-t border-gray-100 bg-gray-50'>
-                    <button
-                        onClick={() => setShowAddHorseModal(true)}
-                        className='w-full py-2.5 bg-primary-light text-white rounded-[10px] font-bold flex items-center justify-center primary-border-hover cursor-pointer gap-2'
-                    >
-                        <Plus size={20} />
-                        Request Horses for {format(date, 'MMM d')}
-                    </button>
+            {(jobsToAddTo.length > 0 || sentJobs.length > 0) && (
+                <div className='p-4 border-t border-gray-100 bg-gray-50 space-y-2'>
+                    {jobsToAddTo.map((job) => (
+                        <button
+                            key={job.id}
+                            onClick={() => setAddingToJob(job)}
+                            className='w-full py-2.5 px-3 bg-primary-light text-white rounded-[10px] font-bold flex items-center justify-center primary-border-hover cursor-pointer gap-2'
+                        >
+                            <Plus size={20} className='shrink-0' />
+                            <span className='truncate'>
+                                {role === 'braider' ? 'Add' : 'Request'} Horses for {format(date, 'MMM d')}
+                                {uniqueJobs.length > 1 ? ` (${otherParty(job)})` : ''}
+                            </span>
+                        </button>
+                    ))}
+                    {sentJobs.length > 0 && (
+                        <p className='text-sm text-gray-500 text-center'>
+                            {uniqueJobs.length > 1 ? `The invoice for ${sentJobs.map(otherParty).join(', ')} was` : 'This invoice was'} already sent. Add anything you forgot from{' '}
+                            <button type='button' onClick={onOpenInvoices} className='font-bold text-primary hover:text-primary-light transition-all cursor-pointer'>
+                                Invoices
+                            </button>
+                            .
+                        </p>
+                    )}
                 </div>
             )}
 
-            <Modal isOpen={showAddHorseModal} setIsOpen={setShowAddHorseModal} className='max-w-2xl p-0 rounded-3xl bg-white overflow-hidden primary-border-bold shadow-2xl'>
-                <AddHorseToJobForm
-                    job={jobs[0]}
-                    horses={horsesRef}
-                    braiderServices={jobs[0].braider.services}
-                    onClose={() => {
-                        setShowAddHorseModal(false);
-                        onClose();
-                    }}
-                    refresh={refresh}
-                    preSelectedDate={date}
-                />
+            <Modal isOpen={!!addingToJob} setIsOpen={() => setAddingToJob(null)} className='max-w-2xl p-0 rounded-3xl bg-white overflow-hidden primary-border-bold shadow-2xl'>
+                {addingToJob && (
+                    <AddHorseToJobForm
+                        job={addingToJob}
+                        horses={horsesRef}
+                        braiderServices={addingToJob.braider.services}
+                        onClose={() => {
+                            setAddingToJob(null);
+                            onClose();
+                        }}
+                        refresh={refresh}
+                        preSelectedDate={date}
+                    />
+                )}
             </Modal>
         </div>
     );
@@ -373,7 +397,7 @@ const AddHorseToJobForm = ({
                 : [
                       ...prev,
                       ...selectedHorseIds.map((horseId) => ({
-                          clientName: horses.find((h) => h.id === horseId)?.client.name,
+                          clientName: horses.find((h) => h.id === horseId)?.client?.name || 'No Client',
                           horseId: horseId,
                           serviceIds: selectedServiceIds,
                           date: selectedDate,
@@ -401,7 +425,7 @@ const AddHorseToJobForm = ({
             })),
         );
         if (res.success) {
-            successToast(`${assignments.length} horse${assignments.length === 1 ? '' : 's'} added to request`);
+            successToast(`${assignments.length} horse${assignments.length === 1 ? '' : 's'} added to ${job.show.name}`);
             refresh();
             onClose();
         } else {
@@ -490,7 +514,9 @@ const AddHorseToJobForm = ({
                                         ? 'border-primary bg-primary-extra-light text-primary shadow-md'
                                         : 'border-gray-200 shadow-sm text-gray-600 hover:border-primary-light',
                                     !selectedDate ||
-                                        job.assignments.filter((a) => isSameDay(calendarDateToLocal(new Date(a.assignmentDate)), selectedDate)).some((a) => a.horse.id === horse.id) ||
+                                        job.assignments
+                                            .filter((a) => isSameDay(calendarDateToLocal(new Date(a.assignmentDate)), selectedDate))
+                                            .some((a) => a.horse.id === horse.id) ||
                                         assignments.some((a) => a.horseId === horse.id && isSameDay(a.date, selectedDate))
                                         ? 'opacity-20 pointer-events-none'
                                         : '',
@@ -591,7 +617,8 @@ const AddHorseToJobForm = ({
                                                             },
                                                         ).format(
                                                             horseAssignments.reduce(
-                                                                (acc, a) => acc + a.serviceIds.reduce((acc, sid) => acc + (braiderServices.find((s) => s.id === sid)?.priceUSD || 0), 0),
+                                                                (acc, a) =>
+                                                                    acc + a.serviceIds.reduce((acc, sid) => acc + (braiderServices.find((s) => s.id === sid)?.priceUSD || 0), 0),
                                                                 0,
                                                             ),
                                                         )}`}</span>

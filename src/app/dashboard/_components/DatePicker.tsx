@@ -22,6 +22,7 @@ import {
     subMonths,
 } from 'date-fns';
 import { cn } from '@/lib/utils';
+import { PAST_SHOW_DAYS } from '@/lib/date-utils';
 import { useOnClickOutside } from '@/hooks/useOnClickOutside';
 
 const DatePicker = ({
@@ -339,7 +340,8 @@ const CalendarElement = ({
 
 const getYears = (endingYear: number) => {
     const years: number[] = [];
-    for (let i = getYear(new Date()); i <= endingYear; i++) years.push(i);
+    // Starts at last year when a recent past date can still fall in it (early January).
+    for (let i = getYear(subDays(new Date(), PAST_SHOW_DAYS)); i <= endingYear; i++) years.push(i);
     return years;
 };
 

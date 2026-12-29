@@ -9,7 +9,47 @@ import { prisma } from '@/lib/prisma';
 import { createNotification } from './notifications';
 import { NotificationType } from '@prisma/client';
 import { getBraiderUsage } from '@/lib/limits';
-import { formatCalendarDate, getUTCStartOfUserDay, toCalendarDateUTC } from '@/lib/date-utils';
+import { getEarliestPastShowDate, toCalendarDateUTC } from '@/lib/date-utils';
+import { getClientBalances, getInvoiceItems, getLiveServices, isBillable, isWithinAdjustWindow } from '@/lib/invoice';
+import { emailFollowUp, emailOriginalInvoice, emailUpdatedInvoice, getInvoiceJob, InvoiceChange } from '@/lib/invoice-emails';
+
+type NewService = { horseId: string; serviceIds: string[]; date: Date };
+
+/** Thrown inside an action to show the person a specific message. */
+class RuleError extends Error {}
+type ActionResult = { success: true; error?: undefined; failedEmails?: string[] } | { success?: undefined; error: string };
+const toError = (error: unknown, fallback: string): ActionResult => {
+    if (error instanceof RuleError) return { error: error.message };
+    console.error(`${fallback}:`, error);
+    return { error: fallback };
+};
+
+const cleanCharge = (charge: { name: string; amount: number }) => {
+    const name = charge.name.trim();
+    const amount = Math.round(charge.amount * 100) / 100;
+    if (!name) throw new RuleError('Enter a name for the expense');
+    if (!Number.isFinite(amount) || amount <= 0) throw new RuleError('Enter an amount above $0');
+    return { name, amount };
+};
+
+/** Only the barn's own horses, the braider's own services and days within the show can go on a job. */
+async function checkNewServices(job: { barnId: string; braiderId: string; show: { startDate: Date; endDate: Date } }, additions: NewService[]) {
+    const horseIds = [...new Set(additions.map((a) => a.horseId))];
+    const serviceIds = [...new Set(additions.flatMap((a) => a.serviceIds))];
+    const [horses, services] = await Promise.all([
+        prisma.horse.findMany({ where: { id: { in: horseIds }, userId: job.barnId } }),
+        prisma.service.count({ where: { id: { in: serviceIds }, userId: job.braiderId } }),
+    ]);
+    if (horses.length !== horseIds.length) throw new RuleError("That horse isn't on this barn's list");
+    if (services !== serviceIds.length) throw new RuleError("That service isn't on this braider's list");
+
+    return additions.map((a) => {
+        const date = toCalendarDateUTC(a.date);
+        if (a.serviceIds.length === 0) throw new RuleError('Choose at least one service');
+        if (date < job.show.startDate || date > job.show.endDate) throw new RuleError("Choose a day within the show's dates");
+        return { horse: horses.find((h) => h.id === a.horseId)!, serviceIds: [...new Set(a.serviceIds)], date };
+    });
+}
 
 export async function createJob(data: { braiderId: string; showId: string; assignments: { horseId: string; serviceIds: string[]; date: Date }[] }, timezoneOffset: number = 0) {
     const session = await auth();
@@ -407,185 +447,270 @@ export async function revertJobReview(jobId: string) {
     }
 }
 
-export async function markJobCompleted(jobId: string, sendInvoiceTo: 'client' | 'barn' | 'both', thanksMessage?: string) {
-    const session = await auth();
-    if (!session?.user?.email) return { error: 'Unauthorized' };
-
-    try {
-        const data: any = {
-            status: 'completed',
-            invoiceSentAt: new Date(),
-            sentTo: sendInvoiceTo === 'client' ? ['client'] : sendInvoiceTo === 'barn' ? ['barn'] : sendInvoiceTo === 'both' ? ['barn', 'client'] : ['barn', 'client'],
-        };
-        if (thanksMessage) data.thanksMessage = thanksMessage;
-
-        const job = await prisma.job.update({
-            where: { id: jobId },
-            data,
-            include: { braider: true },
-        });
-
-        await createNotification(
-            job.barnId,
-            NotificationType.job_completed,
-            `Job completed by ${job.braider.name}. ${sendInvoiceTo === 'client' ? 'Client(s) have received the invoice, but the barn did not.' : sendInvoiceTo === 'barn' ? 'The barn has received the invoice, but the client(s) did not.' : sendInvoiceTo === 'both' ? 'The barn and client(s) have received the invoice' : ''}`,
-            job.id,
-            job.braiderId,
-            job.braider.image,
-            sendInvoiceTo,
-        );
-
-        revalidatePath('/dashboard');
-        return { success: true };
-    } catch (error) {
-        console.error('Mark completed error:', error);
-        return { error: 'Failed to mark job as completed' };
-    }
-}
-
-export async function resendInvoice(resendOptions: {
-    jobId: string;
-    sendInvoiceTo: ('barn' | string)[];
-    thanksMessage: string;
-    newCharges: {
-        id: string;
-        assignmentId: string;
-        name: string;
-        amount: number;
-        horseName: string;
-    }[];
-    removedCharges: {
-        id: string;
-        amount: number;
-    }[];
-    removedServices: {
-        serviceId: string;
-        day: Date;
-        amount: number;
-        horseName: string;
-    }[];
-}) {
+export async function markJobCompleted(jobId: string, sendInvoiceTo: 'client' | 'barn' | 'both', thanksMessage?: string): Promise<ActionResult> {
     const session = await auth();
     if (!session?.user?.id) return { error: 'Unauthorized' };
 
-    const { jobId, sendInvoiceTo, thanksMessage, newCharges, removedCharges, removedServices } = resendOptions;
-
     try {
-        const oldJob = await prisma.job.findUnique({ where: { id: jobId }, include: { assignments: { include: { horse: true } } } });
-        if (!oldJob) return { error: 'No job found with that ID' };
+        const existing = await prisma.job.findUnique({ where: { id: jobId } });
+        if (!existing || existing.braiderId !== session.user.id) return { error: 'Job not found' };
 
-        const sendTo =
-            !sendInvoiceTo.includes('barn') && sendInvoiceTo.length > 0
-                ? 'client'
-                : sendInvoiceTo.includes('barn') && sendInvoiceTo.length === 1
-                  ? 'barn'
-                  : sendInvoiceTo.includes('barn') && sendInvoiceTo.length > 1
-                    ? 'both'
-                    : 'both';
-
-        const data: any = {
-            status: 'completed',
-            invoiceSentAt: new Date(),
-            // sentTo: sendTo === 'client' ? ['client'] : sendTo === 'barn' ? ['barn'] : sendTo === 'both' ? ['barn', 'client'] : ['barn', 'client'],
-            thanksMessage,
-        };
-
-        if (newCharges.length > 0) {
-            const newChargeData: any[] = newCharges.map((charge) => ({ assignmentId: charge.assignmentId, name: charge.name, amount: charge.amount }));
-
-            await prisma.customCharge.createMany({
-                data: newChargeData,
-            });
-        }
-
-        if (removedCharges.length > 0) {
-            await prisma.customCharge.deleteMany({ where: { id: { in: removedCharges.map((charge) => charge.id) } } });
-        }
-
-        if (removedServices.length > 0) {
-            const removeServicesData: { serviceId: string; assignmentId: string }[] = [];
-            removedServices.forEach((service) => {
-                const showName = service.horseName.split('/////')[0];
-                const barnName = service.horseName.split('/////')[1].replace('(', '').replace(')', '');
-                const assignmentId = oldJob.assignments.find(
-                    (a) => a.horse.showName === showName && a.horse.barnName === barnName && a.assignmentDate.getTime() === service.day.getTime(),
-                )?.id;
-
-                if (assignmentId) removeServicesData.push({ serviceId: service.serviceId, assignmentId });
-            });
-
-            await prisma.$transaction(
-                removeServicesData.map((data) => prisma.jobAssignment.update({ where: { id: data.assignmentId }, data: { canceledServiceIds: { push: data.serviceId } } })),
-            );
-        }
-
-        const job = await prisma.job.update({
+        const now = new Date();
+        await prisma.job.update({
             where: { id: jobId },
-            data,
-            include: { braider: true },
-        });
-
-        await createNotification(
-            job.barnId,
-            NotificationType.job_completed,
-            `Invoice updated by ${job.braider.name}. ${sendTo === 'client' ? 'Client(s) have received the invoice, but the barn did not.' : sendTo === 'barn' ? 'The barn has received the invoice, but the client(s) did not.' : sendTo === 'both' ? 'The barn and client(s) have received the invoice' : ''}`,
-            job.id,
-            job.braiderId,
-            job.braider.image,
-            sendTo,
-            sendInvoiceTo,
-            true,
-        );
-
-        revalidatePath('/dashboard');
-        return { success: true };
-    } catch (error) {
-        console.error('Mark completed error:', error);
-        return { error: 'Failed to mark job as completed' };
-    }
-}
-
-export async function addCustomCharge(assignmentId: string, name: string, amount: number) {
-    const session = await auth();
-    if (!session?.user?.email) return { error: 'Unauthorized' };
-
-    try {
-        await prisma.customCharge.create({
             data: {
-                assignmentId,
-                name,
-                amount,
+                status: 'completed',
+                invoiceSentAt: now,
+                firstInvoiceSentAt: existing.firstInvoiceSentAt ?? now,
+                sentTo: sendInvoiceTo === 'both' ? ['barn', 'client'] : [sendInvoiceTo],
+                ...(thanksMessage ? { thanksMessage } : {}),
             },
         });
 
+        const job = (await getInvoiceJob(jobId))!;
+        await createNotification(
+            job.barnId,
+            NotificationType.job_completed,
+            `Job completed by ${job.braider.name}. ${describeRecipients(sendInvoiceTo)}`,
+            job.id,
+            job.braiderId,
+            job.braider.image,
+        );
+        const failedEmails = await emailOriginalInvoice(job, sendInvoiceTo);
+
         revalidatePath('/dashboard');
-        return { success: true };
+        return { success: true, failedEmails };
     } catch (error) {
-        console.error('Add custom charge error:', error);
-        return { error: 'Failed to add custom charge' };
+        return toError(error, 'Failed to mark job as completed');
     }
 }
 
-export async function removeCustomCharge(chargeId: string) {
+const describeRecipients = (sentTo: 'client' | 'barn' | 'both') =>
+    ({
+        client: 'Client(s) have received the invoice, but the barn did not.',
+        barn: 'The barn has received the invoice, but the client(s) did not.',
+        both: 'The barn and client(s) have received the invoice',
+    })[sentTo];
+
+/**
+ * Adjust & Resend. Everything is checked before anything is saved, and it saves together or not at all.
+ * Additions to something already paid stay unpaid on their own, so nobody is billed twice.
+ */
+export async function resendInvoice(options: {
+    jobId: string;
+    sendInvoiceTo: ('barn' | string)[];
+    thanksMessage: string;
+    newServices: NewService[];
+    newCharges: { horseId: string; name: string; amount: number }[];
+    removedCharges: { id: string }[];
+    removedServices: { assignmentId: string; serviceId: string }[];
+}): Promise<ActionResult> {
     const session = await auth();
-    if (!session?.user?.email) return { error: 'Unauthorized' };
+    if (!session?.user?.id) return { error: 'Unauthorized' };
+
+    const { jobId, sendInvoiceTo, thanksMessage } = options;
 
     try {
-        await prisma.customCharge.delete({
-            where: { id: chargeId },
+        const job = await getInvoiceJob(jobId);
+        if (!job || job.braiderId !== session.user.id || !job.invoiceSentAt) return { error: 'Invoice not found' };
+        if (!isWithinAdjustWindow(job)) return { error: 'Invoices can only be adjusted for 14 days after they are first sent. Use Follow Up instead.' };
+        if (sendInvoiceTo.length === 0) return { error: 'Choose who should get the invoice' };
+
+        const before = getClientBalances(job.assignments);
+        const items = getInvoiceItems(job.assignments);
+        const additions = await checkNewServices(job, options.newServices);
+        const newCharges = options.newCharges.map((charge) => ({ ...cleanCharge(charge), horseId: charge.horseId }));
+
+        const removed = [
+            ...options.removedServices.map(({ assignmentId, serviceId }) => items.find((i) => i.kind === 'service' && i.assignmentId === assignmentId && i.id === serviceId)),
+            ...options.removedCharges.map(({ id }) => items.find((i) => i.kind !== 'service' && i.id === id)),
+        ].map((item) => {
+            if (!item) throw new RuleError('Something you removed is no longer on this invoice. Refresh and try again.');
+            if (item.paidAt) throw new RuleError(`${item.name} has already been paid for, so it can't be removed`);
+            return item;
         });
+
+        const now = new Date();
+        await prisma.$transaction(async (tx) => {
+            for (const item of removed.filter((i) => i.kind === 'service')) {
+                await tx.jobAssignment.update({ where: { id: item.assignmentId }, data: { canceledServiceIds: { push: item.id } } });
+            }
+            await tx.customCharge.deleteMany({ where: { id: { in: removed.filter((i) => i.kind !== 'service').map((i) => i.id) } } });
+
+            const getRows = () => tx.jobAssignment.findMany({ where: { jobId }, include: { services: true, customCharges: true, horse: true } });
+
+            for (const { horse, serviceIds, date } of additions) {
+                const sameDay = (await getRows()).filter((a) => isBillable(a) && a.horseId === horse.id && a.assignmentDate.getTime() === date.getTime());
+                const billed = sameDay.flatMap(getLiveServices).find((service) => serviceIds.includes(service.id));
+                if (billed) throw new RuleError(`${billed.name} is already on the invoice for ${horse.barnName} that day`);
+
+                const unpaid = sameDay.find((a) => !a.paidAt);
+                if (unpaid) {
+                    await tx.jobAssignment.update({
+                        where: { id: unpaid.id },
+                        data: {
+                            services: { connect: serviceIds.map((id) => ({ id })) },
+                            canceledServiceIds: unpaid.canceledServiceIds.filter((id) => !serviceIds.includes(id)),
+                            completedServiceIds: [...new Set([...unpaid.completedServiceIds, ...serviceIds])],
+                        },
+                    });
+                } else {
+                    await tx.jobAssignment.create({
+                        data: {
+                            jobId,
+                            horseId: horse.id,
+                            assignmentDate: date,
+                            status: 'accepted',
+                            addedByBraider: true,
+                            services: { connect: serviceIds.map((id) => ({ id })) },
+                            completedServiceIds: serviceIds,
+                            // Counts toward the plan's current cycle, unless this horse and day already did.
+                            completedAt: sameDay.length > 0 ? null : now,
+                        },
+                    });
+                }
+            }
+
+            const rows = await getRows();
+            for (const { horseId, name, amount } of newCharges) {
+                const options = rows.filter((a) => isBillable(a) && a.horseId === horseId);
+                const target = options.find((a) => !a.paidAt) ?? options[0];
+                if (!target) throw new RuleError(`"${name}" needs a horse that's on the invoice`);
+                await tx.customCharge.create({ data: { assignmentId: target.id, name, amount } });
+            }
+
+            for (const row of rows.filter((a) => removed.some((item) => item.assignmentId === a.id) && getLiveServices(a).length === 0)) {
+                if (row.customCharges.length > 0) {
+                    const other = rows.find((a) => isBillable(a) && a.horseId === row.horseId);
+                    if (!other) throw new RuleError(`Remove ${row.horse.barnName}'s expenses too, or keep at least one service`);
+                    await tx.customCharge.updateMany({ where: { assignmentId: row.id }, data: { assignmentId: other.id } });
+                }
+                await tx.jobAssignment.update({ where: { id: row.id }, data: { status: 'canceled', canceledAt: now } });
+            }
+
+            await tx.job.update({ where: { id: jobId }, data: { status: 'completed', invoiceSentAt: now, thanksMessage } });
+        });
+
+        const updated = (await getInvoiceJob(jobId))!;
+        const sentTo = !sendInvoiceTo.includes('barn') ? 'client' : sendInvoiceTo.length === 1 ? 'barn' : 'both';
+        await createNotification(
+            job.barnId,
+            NotificationType.job_completed,
+            `Invoice updated by ${job.braider.name}. ${describeRecipients(sentTo)}`,
+            job.id,
+            job.braiderId,
+            job.braider.image,
+        );
+        const failedEmails = await emailUpdatedInvoice(updated, before, sendInvoiceTo, removed);
+
+        revalidatePath('/dashboard');
+        return { success: true, failedEmails };
+    } catch (error) {
+        return toError(error, 'Failed to resend invoice');
+    }
+}
+
+/** Follow Up: replaces Adjust & Resend after 14 days. A reminder for one client, plus late charges. */
+export async function sendFollowUp(options: {
+    jobId: string;
+    clientId: string | null;
+    sendTo: ('client' | 'barn')[];
+    charge: { name: string; amount: number } | null;
+    removedChargeIds: string[];
+}): Promise<ActionResult> {
+    const session = await auth();
+    if (!session?.user?.id) return { error: 'Unauthorized' };
+
+    const { jobId, clientId, sendTo, removedChargeIds } = options;
+
+    try {
+        const job = await getInvoiceJob(jobId);
+        if (!job || job.braiderId !== session.user.id || !job.invoiceSentAt) return { error: 'Invoice not found' };
+        if (isWithinAdjustWindow(job)) return { error: 'This invoice can still be changed with Adjust & Resend' };
+
+        const client = getClientBalances(job.assignments).find((balance) => balance.clientId === clientId);
+        if (!client) return { error: 'That client has nothing on this invoice' };
+        if (sendTo.length === 0) return { error: 'Choose who should get the follow-up' };
+        if (sendTo.includes('client') && !client.email) return { error: `${client.name} has no email address` };
+
+        const charge = options.charge ? cleanCharge(options.charge) : null;
+        const removed: InvoiceChange[] = removedChargeIds.map((id) => {
+            const item = client.items.find((i) => i.kind === 'followUp' && i.id === id);
+            if (!item) throw new RuleError('Only charges added in Follow Up can be removed here');
+            if (item.paidAt) throw new RuleError(`${item.name} has already been paid for, so it can't be removed`);
+            return { name: item.name, amount: item.amount };
+        });
+        if (client.due === 0 && !charge) return { error: `${client.name} has already paid. Add a charge to send a follow-up.` };
+
+        await prisma.$transaction([
+            prisma.customCharge.deleteMany({ where: { id: { in: removedChargeIds } } }),
+            // Charges live on an assignment, so any of the client's rows can hold one. isFollowUp keeps it out of the horse's total.
+            ...(charge ? [prisma.customCharge.create({ data: { ...charge, assignmentId: client.items[0].assignmentId, isFollowUp: true } })] : []),
+        ]);
+
+        const updated = (await getInvoiceJob(jobId))!;
+        if (charge || removed.length > 0 || sendTo.includes('barn')) {
+            const changes = [charge ? `added ${charge.name}` : '', ...removed.map((item) => `removed ${item.name}`)].filter(Boolean).join(' and ');
+            await createNotification(
+                job.barnId,
+                NotificationType.job_completed,
+                changes
+                    ? `${job.braider.name} ${changes} for ${client.name} at ${job.show.name}`
+                    : `${job.braider.name} sent a payment reminder for ${client.name} at ${job.show.name}`,
+                job.id,
+                job.braiderId,
+                job.braider.image,
+            );
+        }
+        const failedEmails = await emailFollowUp(updated, client, sendTo, charge ? [charge] : [], removed);
+
+        revalidatePath('/dashboard');
+        return { success: true, failedEmails };
+    } catch (error) {
+        return toError(error, 'Failed to send follow-up');
+    }
+}
+
+export async function addCustomCharge(assignmentId: string, name: string, amount: number): Promise<ActionResult> {
+    const session = await auth();
+    if (!session?.user?.id) return { error: 'Unauthorized' };
+
+    try {
+        const assignment = await prisma.jobAssignment.findUnique({ where: { id: assignmentId }, include: { job: true } });
+        if (!assignment || assignment.job.braiderId !== session.user.id) return { error: 'Horse not found' };
+        if (assignment.job.invoiceSentAt) return { error: 'This invoice was already sent. Change it from the Invoices page.' };
+
+        await prisma.customCharge.create({ data: { assignmentId, ...cleanCharge({ name, amount }) } });
 
         revalidatePath('/dashboard');
         return { success: true };
     } catch (error) {
-        console.error('Remove custom charge error:', error);
-        return { error: 'Failed to remove custom charge' };
+        return toError(error, 'Failed to add custom charge');
     }
 }
 
-export async function addAssignmentsToJob(jobId: string, assignments: { horseId: string; serviceIds: string[]; date: Date }[]) {
+export async function removeCustomCharge(chargeId: string): Promise<ActionResult> {
     const session = await auth();
-    if (!session?.user?.email) return { error: 'Unauthorized' };
+    if (!session?.user?.id) return { error: 'Unauthorized' };
+
+    try {
+        const charge = await prisma.customCharge.findUnique({ where: { id: chargeId }, include: { assignment: { include: { job: true } } } });
+        if (!charge || charge.assignment.job.braiderId !== session.user.id) return { error: 'Expense not found' };
+        if (charge.assignment.job.invoiceSentAt) return { error: 'This invoice was already sent. Change it from the Invoices page.' };
+
+        await prisma.customCharge.delete({ where: { id: chargeId } });
+
+        revalidatePath('/dashboard');
+        return { success: true };
+    } catch (error) {
+        return toError(error, 'Failed to remove custom charge');
+    }
+}
+
+/** Adds horses before the invoice is sent. A braider's additions are accepted straight away; a barn's wait for the braider. */
+export async function addAssignmentsToJob(jobId: string, assignments: NewService[]): Promise<ActionResult> {
+    const session = await auth();
+    if (!session?.user?.id) return { error: 'Unauthorized' };
 
     try {
         const job = await prisma.job.findUnique({
@@ -593,15 +718,32 @@ export async function addAssignmentsToJob(jobId: string, assignments: { horseId:
             include: { barn: true, braider: true, show: true, assignments: true },
         });
 
-        if (!job) return { error: 'Job not found' };
-        if (job.status === 'completed') return { error: 'Cannot add to completed job' };
+        const isBraider = job?.braiderId === session.user.id;
+        if (!job || (!isBraider && job.barnId !== session.user.id)) return { error: 'Job not found' };
+        if (job.status === 'completed' || job.invoiceSentAt) {
+            return {
+                error: isBraider
+                    ? 'This invoice was already sent. Add horses with Adjust & Resend on the Invoices page.'
+                    : 'This invoice was already sent. Ask your braider to add the horse.',
+            };
+        }
+        if (isBraider && job.status === 'editing') return { error: "The barn hasn't sent this request yet" };
+        if (isBraider && job.status === 'reviewing') return { error: 'This invoice is under review. Revert the review to add horses.' };
+        if (assignments.length === 0) return { error: 'Choose at least one horse' };
 
-        const timezoneOffset = new Date().getTimezoneOffset();
+        const additions = await checkNewServices(job, assignments);
+        const taken = new Set(
+            job.assignments.filter((a) => !a.canceledAt && a.status !== 'denied' && a.status !== 'canceled').map((a) => `${a.horseId} ${a.assignmentDate.getTime()}`),
+        );
+        for (const { horse, date } of additions) {
+            const key = `${horse.id} ${date.getTime()}`;
+            if (taken.has(key)) return { error: `${horse.barnName} is already on this job that day. Edit the horse to add a service.` };
+            taken.add(key);
+        }
 
         const { count, limit, period } = await getBraiderUsage(job.braiderId, job.braider.subscriptionTier, new Date());
-        const newHorsesCount = assignments.length;
-
-        if (period !== 'unlimited' && count + newHorsesCount > limit) {
+        if (period !== 'unlimited' && count + additions.length > limit) {
+            if (isBraider) return { error: `This goes over your limit of ${limit} horses per ${period}.` };
             await createNotification(
                 job.braiderId,
                 NotificationType.limit_exceeded,
@@ -612,34 +754,50 @@ export async function addAssignmentsToJob(jobId: string, assignments: { horseId:
             return { error: `Request exceeds braider's limit of ${limit} horses per ${period}. Sorry!` };
         }
 
-        for (const a of assignments) {
-            await prisma.jobAssignment.create({
-                data: {
-                    jobId,
-                    horseId: a.horseId,
-                    assignmentDate: toCalendarDateUTC(a.date),
-                    status: 'pending',
-                    services: {
-                        connect: a.serviceIds.map((id) => ({ id })),
+        await prisma.$transaction(
+            additions.map(({ horse, serviceIds, date }) =>
+                prisma.jobAssignment.create({
+                    data: {
+                        jobId,
+                        horseId: horse.id,
+                        assignmentDate: date,
+                        status: isBraider ? 'accepted' : 'pending',
+                        addedByBraider: isBraider,
+                        services: { connect: serviceIds.map((id) => ({ id })) },
                     },
-                },
-            });
-        }
+                }),
+            ),
+        );
 
+        const [author, recipientId] = isBraider ? [job.braider, job.barnId] : [job.barn, job.braiderId];
         await createNotification(
-            job.braiderId,
+            recipientId,
             NotificationType.job_status_change,
-            `${job.barn.name} added ${assignments.length} horse(s) to ${job.show.name}`,
+            `${author.name} added ${additions.length} horse${additions.length === 1 ? '' : 's'} to ${job.show.name}`,
             job.id,
-            job.barn.id,
-            job.barn.image,
+            author.id,
+            author.image,
         );
 
         revalidatePath('/dashboard');
         return { success: true };
     } catch (error) {
-        console.error('Add assignments error:', error);
-        return { error: 'Failed to add assignments' };
+        return toError(error, 'Failed to add assignments');
+    }
+}
+
+/** The barn's horses, for the barn or the braider on this job. Everyone else gets an empty list. */
+export async function getHorsesForJob(jobId: string) {
+    const session = await auth();
+    if (!session?.user?.id) return [];
+
+    try {
+        const job = await prisma.job.findUnique({ where: { id: jobId } });
+        if (!job || (job.barnId !== session.user.id && job.braiderId !== session.user.id)) return [];
+        return await prisma.horse.findMany({ where: { userId: job.barnId }, include: { client: true }, orderBy: { showName: 'asc' } });
+    } catch (error) {
+        console.error('Get horses for job error:', error);
+        return [];
     }
 }
 
@@ -649,7 +807,7 @@ export async function getBraiderData(braiderId: string) {
             where: { id: braiderId },
             include: {
                 shows: {
-                    where: { endDate: { gte: getUTCStartOfUserDay() } },
+                    where: { endDate: { gte: getEarliestPastShowDate() } },
                     orderBy: { startDate: 'asc' },
                 },
                 services: true,
@@ -776,7 +934,13 @@ export async function assignSubcontractorToAssignment(assignmentId: string, subc
                 where: { id: assignment.jobId },
                 data: { subcontractors: { connect: { id: subcontractorId } } },
             });
-            await createNotification(subcontractorId, NotificationType.job_request, `${assignment.job.braider.name} assigned you a horse`, assignment.jobId, assignment.job.braiderId);
+            await createNotification(
+                subcontractorId,
+                NotificationType.job_request,
+                `${assignment.job.braider.name} assigned you a horse`,
+                assignment.jobId,
+                assignment.job.braiderId,
+            );
 
             if (previousSubcontractorId && previousSubcontractorId !== subcontractorId) {
                 const remainingCount = await prisma.jobAssignment.count({
@@ -979,34 +1143,39 @@ export async function getBraiderUsageAction(userId: string, timezoneOffset: numb
     }
 }
 
-export async function markClientPaid(jobId: string, clientId: string | null, markPaid: boolean) {
+/**
+ * Marking paid only stamps what is still unpaid, so earlier payment dates survive.
+ * Unmarking undoes the most recent payment only.
+ */
+export async function markClientPaid(jobId: string, clientId: string | null, markPaid: boolean): Promise<ActionResult> {
     const session = await auth();
-    if (!session?.user?.email) return { error: 'Unauthorized' };
+    if (!session?.user?.id) return { error: 'Unauthorized' };
 
     try {
         const job = await prisma.job.findUnique({
             where: { id: jobId },
-            include: { assignments: { include: { horse: true } } },
+            include: { assignments: { include: { horse: true, customCharges: true } } },
         });
+        if (!job || job.braiderId !== session.user.id) return { error: 'Job not found' };
 
-        if (!job) return { error: 'Job not found' };
+        const assignments = job.assignments.filter((a) => a.horse.clientId === clientId);
+        if (assignments.length === 0) return { error: 'No assignments found for client' };
 
-        const assignmentIds = job.assignments.filter((a) => a.horse.clientId === clientId).map((a) => a.id);
+        const payments = [...assignments, ...assignments.flatMap((a) => a.customCharges)].flatMap((item) => (item.paidAt ? [item.paidAt.getTime()] : []));
+        if (!markPaid && payments.length === 0) return { success: true };
 
-        if (assignmentIds.length === 0) return { error: 'No assignments found for client' };
-
-        await prisma.jobAssignment.updateMany({
-            where: { id: { in: assignmentIds } },
-            data: {
-                paidAt: markPaid ? new Date() : null,
-            },
-        });
+        const from = markPaid ? null : new Date(Math.max(...payments));
+        const to = markPaid ? new Date() : null;
+        const ids = assignments.map((a) => a.id);
+        await prisma.$transaction([
+            prisma.jobAssignment.updateMany({ where: { id: { in: ids }, paidAt: from }, data: { paidAt: to } }),
+            prisma.customCharge.updateMany({ where: { assignmentId: { in: ids }, paidAt: from }, data: { paidAt: to } }),
+        ]);
 
         revalidatePath('/dashboard');
         return { success: true };
     } catch (error) {
-        console.error('Mark client paid error:', error);
-        return { error: 'Failed to update payment status' };
+        return toError(error, 'Failed to update payment status');
     }
 }
 
@@ -1021,28 +1190,20 @@ export async function getEarningsHistory(period: 'day' | 'week' | 'month' | 'yea
         const assignments = await prisma.jobAssignment.findMany({
             where: {
                 job: { braiderId: user.id },
-                paidAt: { not: null },
+                OR: [{ paidAt: { not: null } }, { customCharges: { some: { paidAt: { not: null } } } }],
             },
-            include: {
-                services: true,
-                customCharges: true,
-            },
-            orderBy: { paidAt: 'asc' },
+            include: { services: true, customCharges: true, horse: true },
         });
 
-        // Helper to calculate assignment total
-        const getAssignmentTotal = (a: any) => {
-            const servicesTotal = a.services.filter((s: any) => !a.canceledServiceIds.includes(s.id)).reduce((acc: number, s: any) => acc + s.priceUSD, 0);
-            const customTotal = a.customCharges.reduce((acc: number, c: any) => acc + c.amount, 0);
-            return servicesTotal + customTotal;
-        };
+        // Services and expenses can be paid on different days, so each counts on its own date.
+        const payments = getInvoiceItems(assignments)
+            .flatMap((item) => (item.paidAt ? [{ amount: item.amount, paidAt: item.paidAt }] : []))
+            .sort((a, b) => a.paidAt.getTime() - b.paidAt.getTime());
 
         const data: Record<string, number> = {};
 
-        assignments.forEach((assignment) => {
-            if (!assignment.paidAt) return;
-
-            const date = new Date(assignment.paidAt);
+        payments.forEach((payment) => {
+            const date = new Date(payment.paidAt);
             let key = '';
 
             if (period === 'day') {
@@ -1060,7 +1221,7 @@ export async function getEarningsHistory(period: 'day' | 'week' | 'month' | 'yea
             }
 
             if (!data[key]) data[key] = 0;
-            data[key] += getAssignmentTotal(assignment);
+            data[key] += payment.amount;
         });
 
         return Object.entries(data).map(([date, amount]) => ({ date, amount }));
@@ -1070,66 +1231,68 @@ export async function getEarningsHistory(period: 'day' | 'week' | 'month' | 'yea
     }
 }
 
-export async function adjustServices(assignmentId: string, newServiceIds: string[]) {
+/** Changes the services on a horse before the invoice is sent. The barn or the braider on the job can do this. */
+export async function adjustServices(assignmentId: string, newServiceIds: string[]): Promise<ActionResult> {
     const session = await auth();
-    if (!session?.user?.email) return { error: 'Unauthorized' };
+    if (!session?.user?.id) return { error: 'Unauthorized' };
     if (!assignmentId || newServiceIds.length === 0) return { error: 'Invalid parameters' };
 
     try {
-        const assignment = await prisma.jobAssignment.findUnique({ where: { id: assignmentId }, include: { services: true } });
-        if (assignment) {
-            const previousServiceIds: string[] = assignment.services.map((s) => s.id);
-            const remainingServiceIds: string[] = newServiceIds.filter((identifier) => previousServiceIds.some((id) => id === identifier));
-            const addingServiceIds: string[] = newServiceIds.filter((identifier) => !previousServiceIds.some((id) => id === identifier));
-            const removingServiceIds: string[] = previousServiceIds.filter((identifier) => !remainingServiceIds.some((id) => identifier === id));
-            if (addingServiceIds.length === 0 && removingServiceIds.length === 0) return { error: 'No changes made' };
+        const assignment = await prisma.jobAssignment.findUnique({
+            where: { id: assignmentId },
+            include: { services: true, horse: true, job: { include: { braider: true, show: true } } },
+        });
+        const job = assignment?.job;
+        if (!assignment || !job || (job.braiderId !== session.user.id && job.barnId !== session.user.id)) return { error: 'No assignment found with that ID.' };
+        if (job.invoiceSentAt || job.status === 'completed') return { error: 'This invoice was already sent, so it can only be changed from the Invoices page.' };
+        if (job.status === 'reviewing') return { error: 'This invoice is under review. Revert the review to change services.' };
 
-            const updatedAssignmentServices = assignment.services.filter(
-                (s) => !removingServiceIds.includes(s.id) && (remainingServiceIds.includes(s.id) || addingServiceIds.includes(s.id)),
-            );
-            const isComplete =
-                updatedAssignmentServices.filter((s) => !assignment.canceledServiceIds.includes(s.id)).length ===
-                    [...new Set(assignment.completedServiceIds.filter((id) => !assignment.canceledServiceIds.includes(id)))].length && assignment.completedServiceIds.length > 0;
+        const previousIds = assignment.services.map((s) => s.id);
+        const addingIds = [...new Set(newServiceIds)].filter((id) => !previousIds.includes(id));
+        const removingIds = previousIds.filter((id) => !newServiceIds.includes(id));
+        if (addingIds.length === 0 && removingIds.length === 0) return { error: 'No changes made' };
+        if ((await prisma.service.count({ where: { id: { in: addingIds }, userId: job.braiderId } })) !== addingIds.length)
+            return { error: "That service isn't on this braider's list" };
 
-            const updatedAssignment = await prisma.jobAssignment.update({
-                where: { id: assignmentId },
-                data: {
-                    services: {
-                        connect: addingServiceIds.map((id) => ({ id })),
-                        disconnect: removingServiceIds.map((id) => ({ id })),
-                    },
-                    completedAt: isComplete ? new Date() : null,
-                },
-                select: { services: true, job: { include: { braider: true } }, canceledServiceIds: true, completedServiceIds: true },
-            });
+        const completedServiceIds = assignment.completedServiceIds.filter((id) => !removingIds.includes(id));
+        const activeIds = [...new Set(newServiceIds)].filter((id) => !assignment.canceledServiceIds.includes(id));
+        const isComplete = activeIds.length > 0 && activeIds.every((id) => completedServiceIds.includes(id));
 
-            if (isComplete) {
-                const { count, limit, period } = await getBraiderUsage(updatedAssignment.job.braiderId, updatedAssignment.job.braider.subscriptionTier, new Date());
-                const newCount = count + 1;
-
-                if (period !== 'unlimited') {
-                    if (newCount === 48) {
-                        await createNotification(
-                            updatedAssignment.job.braiderId,
-                            NotificationType.limit_approaching,
-                            `You have serviced ${newCount} horses out of your ${limit} ${period === 'week' ? 'weekly' : period === 'day' ? 'daily' : 'weekly'} limit.`,
-                            null,
-                            null,
-                            null,
-                        );
-                    } else if (newCount > 50) {
-                        return {
-                            error: `You have reached your limit of 50 horses per ${period === 'week' ? 'week' : 'day'}.`,
-                        };
-                    }
-                }
+        if (isComplete && !assignment.completedAt) {
+            const { count, limit, period } = await getBraiderUsage(job.braiderId, job.braider.subscriptionTier, new Date());
+            if (period !== 'unlimited' && count + 1 > limit) return { error: `You have reached your limit of ${limit} horses per ${period}.` };
+            if (period !== 'unlimited' && count + 1 === 48) {
+                await createNotification(
+                    job.braiderId,
+                    NotificationType.limit_approaching,
+                    `You have serviced ${count + 1} horses out of your ${limit} ${period === 'day' ? 'daily' : 'weekly'} limit.`,
+                );
             }
+        }
 
-            return { success: true };
-        } else return { error: 'No assignment found with that ID.' };
+        await prisma.jobAssignment.update({
+            where: { id: assignmentId },
+            data: {
+                services: { connect: addingIds.map((id) => ({ id })), disconnect: removingIds.map((id) => ({ id })) },
+                completedServiceIds,
+                completedAt: isComplete ? (assignment.completedAt ?? new Date()) : null,
+            },
+        });
+
+        if (job.braiderId === session.user.id) {
+            await createNotification(
+                job.barnId,
+                NotificationType.horse_status_change,
+                `${job.braider.name} changed the services for ${assignment.horse.barnName} on ${format(assignment.assignmentDate, 'EEE do', { timeZone: 'UTC' })} for ${job.show.name}`,
+                null,
+                job.braiderId,
+            );
+        }
+
+        revalidatePath('/dashboard');
+        return { success: true };
     } catch (error) {
-        console.error('Error adjusting services:', error);
-        return { error: 'Error adjusting services' };
+        return toError(error, 'Error adjusting services');
     }
 }
 

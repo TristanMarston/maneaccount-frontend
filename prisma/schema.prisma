@@ -163,7 +163,7 @@ model User {
   sentShowInvites     ShowInvite[]   @relation("ShowInviter")
   receivedShowInvites ShowInvite[]   @relation("ShowInvitee")
   calendarNotes       CalendarNote[] @relation(name: "CalendarNoteToUser")
-  googleCalendarId   String?
+  googleCalendarId    String?
 
   notifications     Notification[] @relation("user")
   sentNotifications Notification[] @relation("sender")
@@ -313,9 +313,10 @@ model Job {
 
   status JobStatus @default(editing)
 
-  assignedAt    DateTime  @default(now())
-  invoiceSentAt DateTime?
-  thanksMessage String?
+  assignedAt         DateTime  @default(now())
+  invoiceSentAt      DateTime? // most recent send
+  firstInvoiceSentAt DateTime? // never changes; starts the 14-day Adjust & Resend window
+  thanksMessage      String?
 
   paymentPlatform String?
 
@@ -388,6 +389,7 @@ model JobAssignment {
   canceledAt          DateTime?
   completedAt         DateTime?
   customCharges       CustomCharge[]
+  addedByBraider      Boolean        @default(false)
 
   paidAt    DateTime?
   createdAt DateTime  @default(now())
@@ -409,10 +411,12 @@ model Client {
 }
 
 model CustomCharge {
-  id           String @id @default(cuid())
+  id           String    @id @default(cuid())
   assignmentId String
   name         String
   amount       Float
+  paidAt       DateTime?
+  isFollowUp   Boolean   @default(false) // late charge billed to the client, not to a horse
 
   assignment JobAssignment @relation(fields: [assignmentId], references: [id], onDelete: Cascade)
 

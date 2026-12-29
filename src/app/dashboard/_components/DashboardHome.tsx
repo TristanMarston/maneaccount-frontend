@@ -32,6 +32,7 @@ import {
 import { horseHead } from '@lucide/lab';
 import { format } from 'date-fns-tz';
 import { getDashboardData } from '@/app/actions/dashboard';
+import { getClientBalances, getInvoiceItems, getTotals } from '@/lib/invoice';
 import { calendarDateToLocal } from '@/lib/date-utils';
 import { Show } from './_calendar/Calendar';
 import { cn } from '@/lib/utils';
@@ -155,7 +156,9 @@ const DashboardHome = ({
                 ) : (
                     <div className='space-y-8 animate-in fade-in duration-500 font-figtree overflow-y-auto pb-28 dashboard-sm:pb-8 pr-1'>
                         {role === 'braider' && !isFrozen && <BraiderView upcomingShows={upcomingShows} jobs={mappedJobShows} setSelectedPage={setSelectedPage} />}
-                        {role === 'subcontractor' && <SubcontractorView upcomingShows={upcomingShows} jobs={mappedJobShows} setSelectedPage={setSelectedPage} userEmail={userEmail} />}
+                        {role === 'subcontractor' && (
+                            <SubcontractorView upcomingShows={upcomingShows} jobs={mappedJobShows} setSelectedPage={setSelectedPage} userEmail={userEmail} />
+                        )}
                         {role === 'barn' && <BarnView upcomingShows={upcomingShows} jobs={mappedJobShows} setSelectedPage={setSelectedPage} />}
                     </div>
                 )}
@@ -169,8 +172,8 @@ const DashboardHome = ({
                     <div>
                         <h1 className='text-4xl font-lusitana font-bold text-gray-900'>Are you sure?</h1>
                         <p className='text-gray-800 text-[17px] font-figtree mt-2'>
-                            This action will accept the connection request from <span className='font-bold'>{checkAcceptModal.name}</span>. Upon acceptance they will be able to view{' '}
-                            <span className='font-bold'>all of your upcoming and ongoing calendar events.</span>
+                            This action will accept the connection request from <span className='font-bold'>{checkAcceptModal.name}</span>. Upon acceptance they will be able to
+                            view <span className='font-bold'>all of your upcoming and ongoing calendar events.</span>
                         </p>
                         <div className='grid @min-[410px]/check-accept:grid-cols-2 gap-3 @min-[410px]/check-accept:gap-4 mt-4'>
                             <button
@@ -422,7 +425,9 @@ const Notification = ({
     handleMarkAsRead: (notificationId: string) => void;
     setNotificationsOpen: React.Dispatch<React.SetStateAction<boolean>>;
     setCheckAcceptModal: React.Dispatch<React.SetStateAction<{ open: boolean; name: string; callback: () => void }>>;
-    setCalendarModal?: React.Dispatch<React.SetStateAction<{ open: boolean; showId: string; showName: string; googleSynced: boolean; appleSynced: boolean; outlookSynced: boolean }>>;
+    setCalendarModal?: React.Dispatch<
+        React.SetStateAction<{ open: boolean; showId: string; showName: string; googleSynced: boolean; appleSynced: boolean; outlookSynced: boolean }>
+    >;
 }) => {
     const [responseFunctions, setResponseFunctions] = useState<{ accept: () => Promise<void> | (() => void); reject: () => Promise<void> | (() => void) } | null>(null);
 
@@ -663,38 +668,15 @@ const BraiderView = ({ upcomingShows, jobs, setSelectedPage }: { upcomingShows: 
 
     const addedJobIds = new Set();
 
-    let unpaidJobs: { [key: string]: { amount: number; date: Date } } = {};
+    const unpaidJobs: { [key: string]: { amount: number; date: Date } } = {};
     jobs.forEach((job) => {
-        if (!job.jobData.invoiceSentAt) return;
-        job.jobData.assignments.forEach((assignment: any) => {
-            const jobKey = job.name + '/////' + job.jobData.barn.name;
-            if (!addedJobIds.has(job.jobData.showId + '/' + job.jobData.barnId)) {
-                if (unpaidJobs[jobKey]) {
-                    unpaidJobs[jobKey] = {
-                        date: job.endDate,
-                        amount:
-                            unpaidJobs[jobKey].amount +
-                            (!assignment.paidAt
-                                ? assignment.customCharges.reduce((cAcc: number, c: any) => cAcc + c.amount, 0) +
-                                  (assignment.canceledAt || !(assignment.status === 'completed' || assignment.status === 'accepted')
-                                      ? 0
-                                      : assignment.services.reduce((ssAcc: number, ss: any) => ssAcc + (assignment.canceledServiceIds.includes(ss.id) ? 0 : ss.priceUSD), 0))
-                                : 0),
-                    };
-                } else {
-                    unpaidJobs[jobKey] = {
-                        date: job.endDate,
-                        amount: !assignment.paidAt
-                            ? assignment.customCharges.reduce((cAcc: number, c: any) => cAcc + c.amount, 0) +
-                              (assignment.canceledAt || !(assignment.status === 'completed' || assignment.status === 'accepted')
-                                  ? 0
-                                  : assignment.services.reduce((ssAcc: number, ss: any) => ssAcc + (assignment.canceledServiceIds.includes(ss.id) ? 0 : ss.priceUSD), 0))
-                            : 0,
-                    };
-                }
-            }
-        });
-        addedJobIds.add(job.jobData.showId + '/' + job.jobData.barnId);
+        const { id, invoiceSentAt, assignments, barn } = job.jobData;
+        if (!invoiceSentAt || addedJobIds.has(id)) return;
+        addedJobIds.add(id);
+
+        const jobKey = job.name + '/////' + barn.name;
+        const { due } = getTotals(getInvoiceItems(assignments));
+        unpaidJobs[jobKey] = { date: job.endDate, amount: (unpaidJobs[jobKey]?.amount ?? 0) + due };
     });
 
     const upcomingEvents = upcomingShows.length;
@@ -834,7 +816,9 @@ const SubcontractorView = ({
 };
 
 const BarnView = ({ upcomingShows, jobs, setSelectedPage }: { upcomingShows: Show[]; jobs: Show[]; setSelectedPage: React.Dispatch<React.SetStateAction<string>> }) => {
-    const allAssignments = jobs.filter((j, index, self) => j.jobData && self.findIndex((s) => s.jobData?.id === j.jobData?.id) === index).flatMap((j) => j.jobData.assignments || []);
+    const allAssignments = jobs
+        .filter((j, index, self) => j.jobData && self.findIndex((s) => s.jobData?.id === j.jobData?.id) === index)
+        .flatMap((j) => j.jobData.assignments || []);
 
     const pendingServicesCount = allAssignments.filter(
         (a: any) =>
@@ -852,29 +836,8 @@ const BarnView = ({ upcomingShows, jobs, setSelectedPage }: { upcomingShows: Sho
 
     processedJobs.forEach((job) => {
         if (!job.jobData.invoiceSentAt) return;
-        const assignments = job.jobData.assignments || [];
-        const clientGroups: { [clientName: string]: number } = {};
-
-        assignments.forEach((a: any) => {
-            if (a.paidAt || a.canceledAt || a.status === 'denied' || a.status === 'canceled') return;
-
-            const servicesTotal = a.services.filter((s: any) => !a.canceledServiceIds.includes(s.id)).reduce((acc: number, s: any) => acc + s.priceUSD, 0);
-            const customTotal = a.customCharges.reduce((acc: number, c: any) => acc + c.amount, 0);
-            const total = servicesTotal + customTotal;
-
-            if (total > 0) {
-                const clientName = a.horse.client?.name || 'Barn/No Client';
-                clientGroups[clientName] = (clientGroups[clientName] || 0) + total;
-            }
-        });
-
-        Object.entries(clientGroups).forEach(([clientName, amount]) => {
-            clientPayments.push({
-                showName: job.name,
-                clientName,
-                amount,
-                date: job.endDate,
-            });
+        getClientBalances(job.jobData.assignments || []).forEach(({ name, due }) => {
+            if (due > 0) clientPayments.push({ showName: job.name, clientName: name, amount: due, date: job.endDate });
         });
     });
 
@@ -1058,7 +1021,10 @@ const InvoicePreviewCard = ({ showName, amount, date, dateText, color }: { showN
         <div className='flex items-center justify-between p-4 rounded-[18px] bg-white border border-gray-100 shadow-sm relative'>
             <div className='flex items-center gap-4 min-w-0'>
                 <div
-                    className={cn('w-12 h-12 rounded-full flex items-center justify-center shrink-0', color === 'amber' ? 'bg-amber-50 text-amber-600' : 'bg-purple-50 text-purple-600')}
+                    className={cn(
+                        'w-12 h-12 rounded-full flex items-center justify-center shrink-0',
+                        color === 'amber' ? 'bg-amber-50 text-amber-600' : 'bg-purple-50 text-purple-600',
+                    )}
                 >
                     <DollarSign size={20} strokeWidth={2.5} />
                 </div>

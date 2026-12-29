@@ -6,7 +6,7 @@ import { prisma } from '@/lib/prisma';
 import { createNotification } from './notifications';
 import { deleteGoogleCalendarEvent, updateGoogleCalendarEvent } from './google-calendar';
 import { NotificationType } from '@prisma/client';
-import { toCalendarDateUTC, getUTCStartOfUserDay } from '@/lib/date-utils';
+import { toCalendarDateUTC, getUTCStartOfUserDay, getEarliestPastShowDate, getServerCalendarToday, PAST_SHOW_DAYS } from '@/lib/date-utils';
 
 type CreateShowInput = {
     name: string;
@@ -21,6 +21,10 @@ type CreateShowInput = {
 export async function createShow(data: CreateShowInput) {
     const session = await auth();
     if (!session?.user?.id) return { error: 'Unauthorized' };
+
+    const startDate = toCalendarDateUTC(data.startDate);
+    const endDate = toCalendarDateUTC(data.endDate);
+    if (startDate < getEarliestPastShowDate()) return { error: `Shows can start up to ${PAST_SHOW_DAYS} days ago` };
 
     try {
         const connections = await prisma.connection.findMany({
@@ -46,8 +50,8 @@ export async function createShow(data: CreateShowInput) {
                 country: data.country,
                 state: data.state,
                 city: data.city,
-                startDate: toCalendarDateUTC(data.startDate),
-                endDate: toCalendarDateUTC(data.endDate),
+                startDate,
+                endDate,
                 invites: {
                     create: connectedUserIds.map((inviteeId) => ({
                         inviterId: user.id,
@@ -59,7 +63,8 @@ export async function createShow(data: CreateShowInput) {
             include: { invites: { include: { invitee: true, inviter: true } } },
         });
 
-        if (connectedUserIds.length > 0) {
+        // A show that is already over still lands on everyone's calendar, but nobody needs an invitation to it.
+        if (endDate >= getServerCalendarToday()) {
             for (const inviteeId of connectedUserIds) {
                 await createNotification(inviteeId, NotificationType.calendar_invite, `${session.user.name} invited you to ${newShow.name}`, newShow.id, user.id);
             }

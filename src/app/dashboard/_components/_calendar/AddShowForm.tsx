@@ -13,7 +13,8 @@ import { createPortal } from 'react-dom';
 import DatePicker from '../DatePicker';
 import { Show } from '@/app/dashboard/_components/_calendar/Calendar';
 import CalendarIntegrationModal from './CalendarIntegrationModal';
-import { calendarDateToLocal } from '@/lib/date-utils';
+import { calendarDateToLocal, PAST_SHOW_DAYS } from '@/lib/date-utils';
+import { startOfDay, subDays } from 'date-fns';
 
 const AddShowForm = ({
     onClose,
@@ -24,7 +25,9 @@ const AddShowForm = ({
     onClose: () => void;
     onSuccess: () => void;
     initialData?: Show;
-    setCalendarModal: React.Dispatch<React.SetStateAction<{ open: boolean; showId: string; showName: string; googleSynced: boolean; appleSynced: boolean; outlookSynced: boolean }>>;
+    setCalendarModal: React.Dispatch<
+        React.SetStateAction<{ open: boolean; showId: string; showName: string; googleSynced: boolean; appleSynced: boolean; outlookSynced: boolean }>
+    >;
 }) => {
     const [formData, setFormData] = useState({
         name: initialData?.name || '',
@@ -161,7 +164,7 @@ const AddShowForm = ({
                                         <DatePicker
                                             onDateSelect={(selectedDate: Date) => setFormData((prev) => ({ ...prev, startDate: selectedDate }))}
                                             selectedDate={formData.startDate}
-                                            noDateBefore={new Date(new Date().setHours(0, 0, 0, 0))}
+                                            noDateBefore={subDays(startOfDay(new Date()), PAST_SHOW_DAYS)}
                                             noDateAfter={formData.endDate}
                                             today={formData.startDate ? formData.startDate : new Date()}
                                             startDateEffect={false}

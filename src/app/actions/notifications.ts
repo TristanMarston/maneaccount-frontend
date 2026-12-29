@@ -5,7 +5,6 @@ import { sendConnectionRequestEmail } from '@/lib/email';
 import { getBraiderUsage } from '@/lib/limits';
 import { prisma } from '@/lib/prisma';
 import { NotificationType } from '@prisma/client';
-import { format } from 'date-fns-tz';
 import { revalidatePath } from 'next/cache';
 import { calendarDateToLocal } from '@/lib/date-utils';
 
@@ -171,17 +170,7 @@ export async function deleteNotification(notificationId: string) {
     }
 }
 
-export async function createNotification(
-    userId: string,
-    type: NotificationType,
-    message: string,
-    targetId?: string | null,
-    senderId?: string | null,
-    image?: string | null,
-    sendInvoiceTo?: 'client' | 'barn' | 'both' | null,
-    specificSendInvoiceTo?: string[],
-    resendInvoice?: boolean,
-) {
+export async function createNotification(userId: string, type: NotificationType, message: string, targetId?: string | null, senderId?: string | null, image?: string | null) {
     try {
         await prisma.notification.create({
             data: {
@@ -197,7 +186,8 @@ export async function createNotification(
         const user = await prisma.user.findUnique({ where: { id: userId } });
         if (!user?.email) return { error: 'No email provided' };
 
-        if (user.emailVerified || type === NotificationType.job_completed) {
+        // job_completed has no email here: invoices are sent by lib/invoice-emails.
+        if (user.emailVerified) {
             if (
                 (type === NotificationType.team_invite && user.allowedNotifications.includes('team_invite')) ||
                 (type === NotificationType.barn_invite && user.allowedNotifications.includes('barn_invite'))
@@ -298,189 +288,6 @@ export async function createNotification(
                             image,
                             link: 'https://maneaccount.com/dashboard',
                         });
-                    }
-                }
-            } else if (type === NotificationType.job_completed) {
-                if (targetId) {
-                    const job = await prisma.job.findUnique({
-                        where: { id: targetId },
-                        include: {
-                            show: true,
-                            braider: true,
-                            assignments: {
-                                include: {
-                                    horse: {
-                                        include: {
-                                            client: true,
-                                        },
-                                    },
-                                    services: true,
-                                    customCharges: true,
-                                },
-                            },
-                        },
-                    });
-
-                    if (job) {
-                        const { sendJobCompletedEmail } = await import('@/lib/email');
-
-                        const mainServiceDetails: Record<
-                            string,
-                            {
-                                horseName: { showName: string; barnName: string };
-                                services: { price: number; name: string; subCharge: boolean }[];
-                                earnings: number;
-                                client: any;
-                            }[]
-                        > = {};
-
-                        const validAssignments = job.assignments
-                            .filter((a) => !a.canceledAt && (a.status === 'completed' || a.status === 'accepted') && a.services.length !== a.canceledServiceIds.length)
-                            .sort((a, b) => a.assignmentDate.getTime() - b.assignmentDate.getTime());
-
-                        for (const horse of validAssignments) {
-                            const dateKey = format(calendarDateToLocal(horse.assignmentDate), 'yyyy-MM-dd');
-                            if (!mainServiceDetails[dateKey]) {
-                                mainServiceDetails[dateKey] = [];
-                            }
-
-                            mainServiceDetails[dateKey].push({
-                                horseName: { showName: horse.horse.showName, barnName: horse.horse.barnName },
-                                services: [
-                                    ...horse.services
-                                        .filter((s: any) => !horse.canceledServiceIds.includes(s.id))
-                                        .map((s: any) => ({
-                                            price: s.priceUSD,
-                                            name: s.name,
-                                            subCharge: false,
-                                        })),
-                                    ...horse.customCharges.map((c: any) => ({
-                                        price: c.amount,
-                                        name: c.name,
-                                        subCharge: true,
-                                    })),
-                                ],
-                                earnings:
-                                    horse.services.reduce((acc: number, s: any) => (!horse.canceledServiceIds.includes(s.id) ? acc + s.priceUSD : acc), 0) +
-                                    horse.customCharges.reduce((acc: number, c: any) => acc + c.amount, 0),
-                                client: horse.horse.client,
-                            });
-                        }
-
-                        const paymentInformation: { venmo?: string; zelle?: string } = {};
-                        if (job.braider.venmo && job.braider.venmoEnabled) paymentInformation.venmo = job.braider.venmo;
-                        if (job.braider.zelle && job.braider.zelle !== 'disabled')
-                            paymentInformation.zelle = job.braider.zelle === 'email' ? job.braider.email || '' : job.braider.phoneNumber || '';
-
-                        // HORSE DETAILS
-
-                        const horseDetails: Record<string, Record<string, { days: Date[]; price: number }>> = {};
-                        const horseExpenses: Record<string, number> = {};
-                        for (const horse of validAssignments) {
-                            const showName = horse.horse.showName;
-                            const barnName = horse.horse.barnName;
-                            const nameKey = `${showName}/////(${barnName})`;
-
-                            if (!horseExpenses[nameKey]) horseExpenses[nameKey] = 0;
-                            if (horse.customCharges.length > 0) horseExpenses[nameKey] += horse.customCharges.reduce((acc, c) => acc + c.amount, 0);
-
-                            if (!horseDetails[nameKey]) horseDetails[nameKey] = {};
-
-                            for (const service of horse.services) {
-                                if (!horse.canceledServiceIds.includes(service.id)) {
-                                    const serviceName = service.name;
-                                    if (!horseDetails[nameKey][serviceName]) horseDetails[nameKey][serviceName] = { days: [], price: 0 };
-
-                                    horseDetails[nameKey][serviceName].days.push(horse.assignmentDate);
-                                    horseDetails[nameKey][serviceName].days.sort((a, b) => a.getTime() - b.getTime());
-                                    horseDetails[nameKey][serviceName].price += service.priceUSD;
-                                }
-                            }
-                        }
-
-                        if (sendInvoiceTo === 'barn' || sendInvoiceTo === 'both') {
-                            await sendJobCompletedEmail({
-                                to: user.email,
-                                braiderName: job.braider.name || 'Braider',
-                                showName: job.show.name,
-                                horseName: 'your horses',
-                                thanksMessage: job.thanksMessage || '',
-                                isClient: false,
-                                image: image || '',
-                                paymentInformation,
-                                serviceDetails: [mainServiceDetails],
-                                horseDetails,
-                                horseExpenses,
-                                resend: resendInvoice === true,
-                            });
-                        }
-
-                        if (sendInvoiceTo === 'client' || sendInvoiceTo === 'both') {
-                            const notifiedClientIds = new Set<string>();
-                            for (const assignment of job.assignments) {
-                                if (
-                                    assignment.canceledAt ||
-                                    !(assignment.status === 'completed' || assignment.status === 'accepted') ||
-                                    assignment.canceledServiceIds.length === assignment.services.length
-                                )
-                                    continue;
-
-                                const client = assignment.horse.client;
-                                if (client && client.email && !notifiedClientIds.has(client.id)) {
-                                    const clientServiceDetails: Record<string, any[]> = {};
-
-                                    for (const [date, horsesInDay] of Object.entries(mainServiceDetails)) {
-                                        const clientHorses = horsesInDay.filter((h) => h.client?.id === client.id);
-                                        if (clientHorses.length > 0) {
-                                            clientServiceDetails[date] = clientHorses;
-                                        }
-                                    }
-
-                                    const clientHorseDetails: Record<string, Record<string, { days: Date[]; price: number }>> = {};
-                                    const clientHorseExpenses: Record<string, number> = {};
-                                    for (const horse of validAssignments.filter((a) => a.horse.clientId === client.id)) {
-                                        const showName = horse.horse.showName;
-                                        const barnName = horse.horse.barnName;
-                                        const nameKey = `${showName}/////(${barnName})`;
-
-                                        if (!clientHorseExpenses[nameKey]) clientHorseExpenses[nameKey] = 0;
-                                        if (horse.customCharges.length > 0) clientHorseExpenses[nameKey] += horse.customCharges.reduce((acc, c) => acc + c.amount, 0);
-
-                                        if (!clientHorseDetails[nameKey]) clientHorseDetails[nameKey] = {};
-
-                                        for (const service of horse.services) {
-                                            if (!horse.canceledServiceIds.includes(service.id)) {
-                                                const serviceName = service.name;
-                                                if (!clientHorseDetails[nameKey][serviceName]) clientHorseDetails[nameKey][serviceName] = { days: [], price: 0 };
-
-                                                clientHorseDetails[nameKey][serviceName].days.push(horse.assignmentDate);
-                                                clientHorseDetails[nameKey][serviceName].days.sort((a, b) => a.getTime() - b.getTime());
-                                                clientHorseDetails[nameKey][serviceName].price += service.priceUSD;
-                                            }
-                                        }
-                                    }
-
-                                    if (Object.keys(clientServiceDetails).length > 0) {
-                                        if (specificSendInvoiceTo === undefined || (specificSendInvoiceTo !== undefined && specificSendInvoiceTo.includes(client.id)))
-                                            await sendJobCompletedEmail({
-                                                to: client.email,
-                                                braiderName: job.braider.name || 'Braider',
-                                                showName: job.show.name,
-                                                horseName: assignment.horse.showName,
-                                                thanksMessage: job.thanksMessage || '',
-                                                isClient: true,
-                                                image: image || '',
-                                                paymentInformation,
-                                                serviceDetails: [clientServiceDetails],
-                                                horseDetails: clientHorseDetails,
-                                                horseExpenses: clientHorseExpenses,
-                                                resend: resendInvoice === true,
-                                            });
-                                            notifiedClientIds.add(client.id);
-                                    }
-                                }
-                            }
-                        }
                     }
                 }
             } else if (type === NotificationType.new_message && user.allowedNotifications.includes('new_message')) {

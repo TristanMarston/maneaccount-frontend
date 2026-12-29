@@ -1,4 +1,3 @@
-
 'use client';
 
 import React, { useState, useEffect, useRef, useLayoutEffect } from 'react';
@@ -44,6 +43,7 @@ import {
     addCustomCharge,
     removeCustomCharge,
     addAssignmentsToJob,
+    getHorsesForJob,
     markJobCompleted,
     acceptAllPendingAssignments,
     respondToSubcontractorAssignment,
@@ -52,8 +52,9 @@ import {
 } from '@/app/actions/jobs';
 import { getTeamMembers } from '@/app/actions/team';
 import { successToast, failToast, loadingToast } from '@/app/context';
-import { getHorses } from '@/app/actions/horses';
 import Modal from '../../Modal';
+import { countHorses, isJobPaid } from '@/lib/invoice';
+import { AddedByBraiderTag, FollowUpCharges } from '../_invoices/FollowUpCharges';
 import { AnimatePresence, motion, Variants } from 'motion/react';
 import { useOnClickOutside } from '@/hooks/useOnClickOutside';
 
@@ -323,6 +324,7 @@ export const JobDetailSubpage = ({
     setSelectedHorse,
     canMarkCompleted = true,
     subscriptionTier,
+    onOpenInvoices,
 }: {
     job: Job;
     role: string;
@@ -334,6 +336,7 @@ export const JobDetailSubpage = ({
     setSelectedHorse: React.Dispatch<React.SetStateAction<any | null>>;
     canMarkCompleted?: boolean;
     subscriptionTier?: SubscriptionTier;
+    onOpenInvoices?: () => void;
 }) => {
     const [job, setJob] = useState<Job>(initialJob);
     const [team, setTeam] = useState<any[]>([]);
@@ -424,7 +427,7 @@ export const JobDetailSubpage = ({
 
     useEffect(() => {
         const fetchHorses = async () => {
-            const result = await getHorses(userId);
+            const result = await getHorsesForJob(job.id);
             if (result) setHorsesRef(result);
         };
 
@@ -478,15 +481,17 @@ export const JobDetailSubpage = ({
             .filter((a) => !a.canceledAt)
             .every((a) => a.status === 'completed' || (a.status === 'accepted' && a.completedServiceIds.length === a.services.length - a.canceledServiceIds.length));
 
-    const horsesCompleted = job.assignments
-        .filter((a) => role !== 'subcontractor' || a.subcontractor?.email === userEmail)
-        .filter(
-            (a) =>
-                !a.canceledAt &&
-                (a.status === 'completed' || a.status === 'accepted') &&
-                a.services.length !== a.canceledServiceIds.length &&
-                a.completedServiceIds.length === a.services.length - a.canceledServiceIds.length,
-        ).length;
+    const horsesCompleted = countHorses(
+        job.assignments
+            .filter((a) => role !== 'subcontractor' || a.subcontractor?.email === userEmail)
+            .filter(
+                (a) =>
+                    !a.canceledAt &&
+                    (a.status === 'completed' || a.status === 'accepted') &&
+                    a.services.length !== a.canceledServiceIds.length &&
+                    a.completedServiceIds.length === a.services.length - a.canceledServiceIds.length,
+            ),
+    );
 
     const assignmentDates = job.assignments.map((a) => calendarDateToLocal(a.assignmentDate).getTime());
     const minDate = assignmentDates.length > 0 ? new Date(Math.min(...assignmentDates)) : null;
@@ -595,7 +600,9 @@ export const JobDetailSubpage = ({
             refresh();
             if (result.disconnected) onBack();
         } else {
-            failToast(`Failed to ${status === 'accepted' ? 'accept assignment' : status === 'denied' ? 'decline assignment' : status === 'restore' ? 'restore assignment' : 'respond'}`);
+            failToast(
+                `Failed to ${status === 'accepted' ? 'accept assignment' : status === 'denied' ? 'decline assignment' : status === 'restore' ? 'restore assignment' : 'respond'}`,
+            );
         }
     };
 
@@ -674,7 +681,7 @@ export const JobDetailSubpage = ({
                         className={cn(
                             'text-sm absolute -top-4 right-2 font-bold px-3 py-0.5 rounded-full border uppercase tracking-wide my-1 bg-white',
                             statusColors[
-                                job.assignments.every((a) => a.paidAt)
+                                isJobPaid(job.assignments)
                                     ? 'paid'
                                     : job.status === 'reviewing'
                                       ? 'reviewing'
@@ -687,7 +694,7 @@ export const JobDetailSubpage = ({
                         )}
                     >
                         {role !== 'subcontractor'
-                            ? job.assignments.every((a) => a.paidAt)
+                            ? isJobPaid(job.assignments)
                                 ? 'paid'
                                 : job.status === 'editing'
                                   ? 'drafting'
@@ -698,7 +705,7 @@ export const JobDetailSubpage = ({
                                       : isJobAccepted && horsesCompleted === 0 && job.assignments.some((a) => !a.canceledAt)
                                         ? 'all accepted'
                                         : horsesCompleted > 0
-                                          ? `${horsesCompleted}/${job.assignments.filter((a) => !a.canceledAt && (a.status === 'accepted' || a.status === 'completed') && a.services.length !== a.canceledServiceIds.length).length} horses completed`
+                                          ? `${horsesCompleted}/${countHorses(job.assignments.filter((a) => !a.canceledAt && (a.status === 'accepted' || a.status === 'completed') && a.services.length !== a.canceledServiceIds.length))} horses completed`
                                           : isJobDenied || job.assignments.every((a) => a.canceledAt || a.status === 'canceled' || a.status === 'denied')
                                             ? 'denied'
                                             : isJobCanceled
@@ -706,7 +713,7 @@ export const JobDetailSubpage = ({
                                               : job.status === 'submitted'
                                                 ? 'all accepted'
                                                 : job.status
-                            : job.assignments.every((a) => a.paidAt)
+                            : isJobPaid(job.assignments)
                               ? 'paid'
                               : isJobDenied
                                 ? 'denied'
@@ -714,7 +721,7 @@ export const JobDetailSubpage = ({
                                   ? 'canceled'
                                   : job.assignments.filter((a) => a.subcontractor?.email === userEmail && a.subcontractorStatus === 'pending').length > 0
                                     ? `${job.assignments.filter((a) => a.subcontractor?.email === userEmail && a.subcontractorStatus === 'pending').length}/${job.assignments.filter((a) => a.subcontractor?.email === userEmail).length} horses pending`
-                                    : `${horsesCompleted}/${job.assignments.filter((a) => !a.canceledAt && a.services.length !== a.canceledServiceIds.length && a.subcontractor?.email === userEmail).length} horses completed`}
+                                    : `${horsesCompleted}/${countHorses(job.assignments.filter((a) => !a.canceledAt && a.services.length !== a.canceledServiceIds.length && a.subcontractor?.email === userEmail))} horses completed`}
                     </span>
                 </div>
 
@@ -772,10 +779,24 @@ export const JobDetailSubpage = ({
                     </div>
                 )}
 
+                {role === 'braider' && job.invoiceSentAt && (
+                    <p className='text-sm text-gray-500 font-figtree'>
+                        This invoice was already sent. To add something you forgot, go to{' '}
+                        <button type='button' onClick={onOpenInvoices} className='font-bold text-primary hover:text-primary-light transition-all cursor-pointer'>
+                            Invoices
+                        </button>
+                        .
+                    </p>
+                )}
+                {role === 'braider' && !job.invoiceSentAt && job.status === 'reviewing' && (
+                    <p className='text-sm text-gray-500 font-figtree'>
+                        This invoice is under review. To add horses or services, choose <span className='font-bold'>Revert Job Review Status</span> below.
+                    </p>
+                )}
                 <div className={cn(job.invoiceSentAt || job.status === 'reviewing' ? 'pointer-events-none opacity-[0.65]' : '')}>
                     <div className='flex justify-between items-center mb-3 mt-4'>
                         <h3 className='text-sm font-bold text-gray-500 uppercase'>Assignments</h3>
-                        {role === 'barn' && !job.invoiceSentAt && (
+                        {(role === 'barn' || (role === 'braider' && job.status === 'submitted')) && !job.invoiceSentAt && (
                             <button
                                 onClick={() => setShowAddHorseModal(true)}
                                 className='text-sm font-bold text-primary flex items-center gap-1.5 primary-border-hover cursor-pointer px-4 py-1 rounded-lg'
@@ -854,6 +875,7 @@ export const JobDetailSubpage = ({
                                                             </p>
                                                         )}
                                                     </div>
+                                                    <FollowUpCharges assignments={assignments} />
                                                     <div className='space-y-3'>
                                                         {assignments
                                                             .sort((a: any, b: any) => a.horse.barnName.localeCompare(b.horse.barnName))
@@ -883,7 +905,8 @@ export const JobDetailSubpage = ({
                                                                                     ].length
                                                                                 ? 'bg-primary-extra-light border-primary/20'
                                                                                 : '',
-                                                                            assignment.status === 'pending' || (role === 'subcontractor' && assignment.subcontractorStatus) === 'pending'
+                                                                            assignment.status === 'pending' ||
+                                                                                (role === 'subcontractor' && assignment.subcontractorStatus) === 'pending'
                                                                                 ? 'bg-white/70'
                                                                                 : '',
                                                                         )}
@@ -925,11 +948,12 @@ export const JobDetailSubpage = ({
                                                                                     <span className='text-gray-500 text-[13px] truncate -mt-0.5'>
                                                                                         Show Name • {assignment.horse.showName}
                                                                                     </span>
+                                                                                    {assignment.addedByBraider && <AddedByBraiderTag />}
                                                                                 </div>
                                                                             </div>
                                                                             <div className='flex items-center gap-2'>
                                                                                 {(role === 'braider' || role === 'subcontractor') &&
-                                                                                    !job.assignments.every((a) => a.paidAt) &&
+                                                                                    !isJobPaid(job.assignments) &&
                                                                                     (activeServices.length === 0 ||
                                                                                         activeServices.length !==
                                                                                             [
@@ -992,7 +1016,9 @@ export const JobDetailSubpage = ({
                                                                                                     <button
                                                                                                         onClick={() =>
                                                                                                             handleSubcontractorResponse(
-                                                                                                                assignment.subcontractorStatus === 'redirected' ? 'accepted' : 'denied',
+                                                                                                                assignment.subcontractorStatus === 'redirected'
+                                                                                                                    ? 'accepted'
+                                                                                                                    : 'denied',
                                                                                                                 assignment.id,
                                                                                                             )
                                                                                                         }
@@ -1003,7 +1029,9 @@ export const JobDetailSubpage = ({
                                                                                                                 : 'text-red-500 red-border-hover',
                                                                                                         )}
                                                                                                     >
-                                                                                                        {assignment.subcontractorStatus === 'redirected' ? 'Restore' : 'Cancel Horse'}
+                                                                                                        {assignment.subcontractorStatus === 'redirected'
+                                                                                                            ? 'Restore'
+                                                                                                            : 'Cancel Horse'}
                                                                                                     </button>
                                                                                                 )
                                                                                             )}
@@ -1022,7 +1050,8 @@ export const JobDetailSubpage = ({
                                                                                             subImage={assignment.subcontractor?.image || ''}
                                                                                             onChange={(val) => handleAssignSub(assignment.id, val, i)}
                                                                                             loading={
-                                                                                                subcontractorLoading?.assignmentId === assignment.id && subcontractorLoading?.index === i
+                                                                                                subcontractorLoading?.assignmentId === assignment.id &&
+                                                                                                subcontractorLoading?.index === i
                                                                                             }
                                                                                             team={team}
                                                                                             disabled={assignment.status !== 'accepted'}
@@ -1034,16 +1063,17 @@ export const JobDetailSubpage = ({
                                                                                         />
                                                                                     </div>
                                                                                 )}
-                                                                                {role === 'barn' &&
-                                                                                    !isGrayed &&
-                                                                                    activeServices.length !==
-                                                                                        [
-                                                                                            ...new Set(
-                                                                                                assignment.completedServiceIds.filter(
-                                                                                                    (id: any) => !assignment.canceledServiceIds.includes(id),
-                                                                                                ),
-                                                                                            ),
-                                                                                        ].length && (
+                                                                                {!isGrayed &&
+                                                                                    ((role === 'braider' && assignment.status === 'accepted') ||
+                                                                                        (role === 'barn' &&
+                                                                                            activeServices.length !==
+                                                                                                [
+                                                                                                    ...new Set(
+                                                                                                        assignment.completedServiceIds.filter(
+                                                                                                            (id: any) => !assignment.canceledServiceIds.includes(id),
+                                                                                                        ),
+                                                                                                    ),
+                                                                                                ].length)) && (
                                                                                         <div
                                                                                             onClick={() =>
                                                                                                 setEditingHorse({
@@ -1086,7 +1116,9 @@ export const JobDetailSubpage = ({
                                                                                     value={assignment.subcontractor?.id || ''}
                                                                                     subImage={assignment.subcontractor?.image || ''}
                                                                                     onChange={(val) => handleAssignSub(assignment.id, val, i)}
-                                                                                    loading={subcontractorLoading?.assignmentId === assignment.id && subcontractorLoading?.index === i}
+                                                                                    loading={
+                                                                                        subcontractorLoading?.assignmentId === assignment.id && subcontractorLoading?.index === i
+                                                                                    }
                                                                                     team={team}
                                                                                     disabled={assignment.status !== 'accepted'}
                                                                                     completed={
@@ -1204,7 +1236,9 @@ export const JobDetailSubpage = ({
                                                                                                         (role !== 'barn' ? (
                                                                                                             <button
                                                                                                                 type='button'
-                                                                                                                disabled={!canEdit || assignment.canceledServiceIds.includes(service.id)}
+                                                                                                                disabled={
+                                                                                                                    !canEdit || assignment.canceledServiceIds.includes(service.id)
+                                                                                                                }
                                                                                                                 onClick={async (e) => {
                                                                                                                     if (canEdit) {
                                                                                                                         setLoadingServiceIds((prev) => [
@@ -1280,7 +1314,7 @@ export const JobDetailSubpage = ({
                                                                                                         (role === 'subcontractor' && assignment.subcontractor?.id === userId)) &&
                                                                                                         !assignment.completedServiceIds.includes(service.id) &&
                                                                                                         !assignment.canceledAt &&
-                                                                                                        !job.assignments.every((a) => a.paidAt) && (
+                                                                                                        !isJobPaid(job.assignments) && (
                                                                                                             <button
                                                                                                                 onClick={() => handleCancelService(assignment.id, service.id)}
                                                                                                                 className={cn(
@@ -1310,33 +1344,35 @@ export const JobDetailSubpage = ({
                                                                                 </div>
 
                                                                                 <div className={cn('space-y-1.5', assignment.status === 'pending' ? 'pointer-events-none' : '')}>
-                                                                                    {assignment.customCharges?.map((charge: any) => (
-                                                                                        <div
-                                                                                            key={charge.id}
-                                                                                            className='flex items-center justify-between bg-amber-50/50 border border-amber-100/50 px-3 py-1.5 rounded-xl group/charge'
-                                                                                        >
-                                                                                            <div className='flex items-center gap-2'>
-                                                                                                <PlusCircle size={14} className='text-amber-500' />
-                                                                                                <span className='text-[13px] font-bold text-amber-900'>{charge.name}</span>
+                                                                                    {assignment.customCharges
+                                                                                        ?.filter((charge: any) => !charge.isFollowUp)
+                                                                                        .map((charge: any) => (
+                                                                                            <div
+                                                                                                key={charge.id}
+                                                                                                className='flex items-center justify-between bg-amber-50/50 border border-amber-100/50 px-3 py-1.5 rounded-xl group/charge'
+                                                                                            >
+                                                                                                <div className='flex items-center gap-2'>
+                                                                                                    <PlusCircle size={14} className='text-amber-500' />
+                                                                                                    <span className='text-[13px] font-bold text-amber-900'>{charge.name}</span>
+                                                                                                </div>
+                                                                                                <div className='flex items-center gap-3'>
+                                                                                                    <span className='text-[13px] font-bold text-amber-700'>
+                                                                                                        {new Intl.NumberFormat('en-US', {
+                                                                                                            style: 'currency',
+                                                                                                            currency: 'USD',
+                                                                                                        }).format(charge.amount)}
+                                                                                                    </span>
+                                                                                                    {role === 'braider' && (
+                                                                                                        <button
+                                                                                                            onClick={() => handleRemoveCharge(charge.id)}
+                                                                                                            className='text-red-400 hover:text-red-500 cursor-pointer'
+                                                                                                        >
+                                                                                                            <Trash2 size={14} />
+                                                                                                        </button>
+                                                                                                    )}
+                                                                                                </div>
                                                                                             </div>
-                                                                                            <div className='flex items-center gap-3'>
-                                                                                                <span className='text-[13px] font-bold text-amber-700'>
-                                                                                                    {new Intl.NumberFormat('en-US', {
-                                                                                                        style: 'currency',
-                                                                                                        currency: 'USD',
-                                                                                                    }).format(charge.amount)}
-                                                                                                </span>
-                                                                                                {role === 'braider' && (
-                                                                                                    <button
-                                                                                                        onClick={() => handleRemoveCharge(charge.id)}
-                                                                                                        className='text-red-400 hover:text-red-500 cursor-pointer'
-                                                                                                    >
-                                                                                                        <Trash2 size={14} />
-                                                                                                    </button>
-                                                                                                )}
-                                                                                            </div>
-                                                                                        </div>
-                                                                                    ))}
+                                                                                        ))}
                                                                                     {role === 'braider' && (
                                                                                         <button
                                                                                             onClick={() => {
@@ -1369,7 +1405,9 @@ export const JobDetailSubpage = ({
                                                                                             currency: 'USD',
                                                                                         }).format(
                                                                                             activeServices.reduce((acc: number, s: any) => acc + s.priceUSD, 0) +
-                                                                                                assignment.customCharges.reduce((acc: number, c: any) => acc + c.amount, 0),
+                                                                                                assignment.customCharges
+                                                                                                    .filter((c: any) => !c.isFollowUp)
+                                                                                                    .reduce((acc: number, c: any) => acc + c.amount, 0),
                                                                                         )}
                                                                                     </span>
                                                                                 </div>
@@ -1486,7 +1524,8 @@ export const JobDetailSubpage = ({
                                         'w-6 h-6',
                                         job.assignments.reduce((acc, a) => acc + [...new Set(a.completedServiceIds)].length, 0) === 0 &&
                                             job.assignments.filter((a) => !a.canceledAt && a.services.length !== a.canceledServiceIds.length).length === 0 &&
-                                            job.assignments.reduce((acc, a) => acc + a.services.filter((s) => !a.canceledServiceIds.includes(s.id) && !a.canceledAt).length, 0) === 0 &&
+                                            job.assignments.reduce((acc, a) => acc + a.services.filter((s) => !a.canceledServiceIds.includes(s.id) && !a.canceledAt).length, 0) ===
+                                                0 &&
                                             job.assignments.reduce(
                                                 (acc, a) => (a.canceledAt ? acc + a.services.length : acc + a.services.filter((s) => a.canceledServiceIds.includes(s.id)).length),
                                                 0,
@@ -1622,7 +1661,10 @@ export const JobDetailSubpage = ({
                                     </span>{' '}
                                     •{' '}
                                     <span>
-                                        {job.assignments.reduce((acc: number, a: any) => acc + a.services.filter((s: any) => !a.canceledServiceIds.includes(s.id) && !a.canceledAt), 0)}{' '}
+                                        {job.assignments.reduce(
+                                            (acc: number, a: any) => acc + a.services.filter((s: any) => !a.canceledServiceIds.includes(s.id) && !a.canceledAt),
+                                            0,
+                                        )}{' '}
                                         Service
                                         {job.assignments.reduce(
                                             (acc: number, a: any) => acc + a.services.filter((s: any) => !a.canceledServiceIds.includes(s.id) && !a.canceledAt),
@@ -1638,7 +1680,7 @@ export const JobDetailSubpage = ({
                 )}
             </Modal>
 
-            {/* Add Horse Modal for Barns */}
+            {/* Add Horse Modal for Barns and Braiders */}
             <Modal isOpen={showAddHorseModal} setIsOpen={setShowAddHorseModal} className='max-w-2xl p-0 rounded-3xl bg-white overflow-hidden primary-border-bold shadow-2xl'>
                 <AddHorseToJobForm job={job} horses={horsesRef} braiderServices={job.braider.services} onClose={() => setShowAddHorseModal(false)} refresh={refresh} />
             </Modal>
@@ -1679,7 +1721,7 @@ const AddHorseToJobForm = ({ job, horses, braiderServices, onClose, refresh }: {
                 : [
                       ...prev,
                       ...selectedHorseIds.map((horseId) => ({
-                          clientName: horses.find((h) => h.id === horseId)?.client.name,
+                          clientName: horses.find((h) => h.id === horseId)?.client?.name || 'No Client',
                           horseId: horseId,
                           serviceIds: selectedServiceIds,
                           date: selectedDate,
@@ -1707,7 +1749,7 @@ const AddHorseToJobForm = ({ job, horses, braiderServices, onClose, refresh }: {
             })),
         );
         if (res.success) {
-            successToast(`${assignments.length} horse${assignments.length === 1 ? '' : 's'} added to request`);
+            successToast(`${assignments.length} horse${assignments.length === 1 ? '' : 's'} added to ${job.show.name}`);
             refresh();
             onClose();
         } else {
@@ -1897,7 +1939,8 @@ const AddHorseToJobForm = ({ job, horses, braiderServices, onClose, refresh }: {
                                                             },
                                                         ).format(
                                                             horseAssignments.reduce(
-                                                                (acc, a) => acc + a.serviceIds.reduce((acc, sid) => acc + (braiderServices.find((s) => s.id === sid)?.priceUSD || 0), 0),
+                                                                (acc, a) =>
+                                                                    acc + a.serviceIds.reduce((acc, sid) => acc + (braiderServices.find((s) => s.id === sid)?.priceUSD || 0), 0),
                                                                 0,
                                                             ),
                                                         )}`}</span>

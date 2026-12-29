@@ -16,6 +16,9 @@ import { ViewShowDetailsModal } from './RequestWorkModals';
 import Modal from '../../Modal';
 import { calendarDateToLocal, toCalendarDateUTC } from '@/lib/date-utils';
 
+// Shows that ended in the last two weeks can still be requested, for work that was forgotten.
+const isPastShow = (show: any) => calendarDateToLocal(show.endDate) < new Date(new Date().setHours(0, 0, 0, 0));
+
 const RequestWorkSubpage = ({
     job: initialJob,
     role,
@@ -525,28 +528,31 @@ const RequestWorkSubpage = ({
                                     <h3 className='font-bold text-gray-500 mb-2 text-lg uppercase'>Which Show?</h3>
                                     <div className='grid grid-cols-1 @min-[480px]/request-page:grid-cols-2 @min-[800px]/request-page:grid-cols-3 gap-3'>
                                         {shows.length > 0 ? (
-                                            shows.map((s) => (
-                                                <button
-                                                    type='button'
-                                                    disabled={braiderJobs.some((j) => j.showId === s.id && j.barn.email === userEmail)}
-                                                    key={s.id}
-                                                    onClick={() => setSelectedShow(s)}
-                                                    className='p-4 rounded-xl border border-gray-200 bg-white shadow-sm hover:border-primary/50 hover:shadow-md cursor-pointer transition-all disabled:opacity-50 disabled:pointer-events-none'
-                                                >
-                                                    <h4 className='font-bold text-gray-900 truncate pr-2 text-[17px] text-left'>{s.name}</h4>
-                                                    <div className='flex items-center gap-1.5 text-sm text-gray-500'>
-                                                        <MapPin size={14} />
-                                                        {s.city}, {s.state}
-                                                    </div>
-                                                    <div className='flex items-center gap-1.5 text-sm text-gray-500 mt-1'>
-                                                        <CalendarIcon size={14} />
-                                                        {format(calendarDateToLocal(s.startDate), 'MMM d')} - {format(calendarDateToLocal(s.endDate), 'MMM d')}
-                                                    </div>
-                                                </button>
-                                            ))
+                                            [...shows]
+                                                .sort((a, b) => Number(isPastShow(a)) - Number(isPastShow(b)))
+                                                .map((s) => (
+                                                    <button
+                                                        type='button'
+                                                        disabled={braiderJobs.some((j) => j.showId === s.id && j.barn.email === userEmail)}
+                                                        key={s.id}
+                                                        onClick={() => setSelectedShow(s)}
+                                                        className='p-4 rounded-xl border border-gray-200 bg-white shadow-sm hover:border-primary/50 hover:shadow-md cursor-pointer transition-all disabled:opacity-50 disabled:pointer-events-none'
+                                                    >
+                                                        <h4 className='font-bold text-gray-900 truncate pr-2 text-[17px] text-left'>{s.name}</h4>
+                                                        <div className='flex items-center gap-1.5 text-sm text-gray-500'>
+                                                            <MapPin size={14} />
+                                                            {s.city}, {s.state}
+                                                        </div>
+                                                        <div className='flex items-center gap-1.5 text-sm text-gray-500 mt-1'>
+                                                            <CalendarIcon size={14} />
+                                                            {format(calendarDateToLocal(s.startDate), 'MMM d')} - {format(calendarDateToLocal(s.endDate), 'MMM d')}
+                                                            {isPastShow(s) && <span className='text-amber-600 font-semibold'>• Ended</span>}
+                                                        </div>
+                                                    </button>
+                                                ))
                                         ) : (
                                             <div className='col-span-3 px-5 text-center py-10 text-gray-400 border-2 border-dashed border-gray-200 rounded-xl'>
-                                                This braider has no upcoming shows listed.
+                                                This braider has no recent or upcoming shows listed.
                                             </div>
                                         )}
                                     </div>
@@ -727,7 +733,8 @@ const RequestWorkSubpage = ({
                                                                 ).format(
                                                                     horseAssignments.reduce(
                                                                         (acc, a) =>
-                                                                            acc + a.serviceIds.reduce((acc, sid) => acc + (braiderServices.find((s) => s.id === sid)?.priceUSD || 0), 0),
+                                                                            acc +
+                                                                            a.serviceIds.reduce((acc, sid) => acc + (braiderServices.find((s) => s.id === sid)?.priceUSD || 0), 0),
                                                                         0,
                                                                     ),
                                                                 )}`}</span>

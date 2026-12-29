@@ -68,6 +68,7 @@ import { formatPhoneNumber } from '../_settings/Settings';
 import RequestWorkSubpage from './RequestWorkSubpage';
 import { Tab } from '../_braider/BraiderDashboard';
 import { calendarDateToLocal } from '@/lib/date-utils';
+import { countHorses, isJobPaid } from '@/lib/invoice';
 
 export type Job = {
     id: string;
@@ -98,6 +99,8 @@ export type Job = {
         subcontractorStatus: 'braider_control' | 'delegated' | 'pending' | 'redirected';
         paidAt: Date;
         assignmentDate: Date;
+        addedByBraider?: boolean;
+        customCharges?: { id: string; name: string; amount: number; paidAt?: Date | null; isFollowUp?: boolean }[];
     }[];
     notes: { id: string; content: string; createdAt: Date; author: { name: string; image?: string } }[];
     invoiceSentAt?: Date;
@@ -320,9 +323,7 @@ const Tasks = ({
                                 <div className='grid grid-cols-1 gap-4'>
                                     {jobs.filter(
                                         (j) =>
-                                            j.assignments.length > 0 &&
-                                            !j.assignments.every((a) => a.status === 'canceled' || a.status === 'denied') &&
-                                            !j.assignments.every((a) => a.paidAt),
+                                            j.assignments.length > 0 && !j.assignments.every((a) => a.status === 'canceled' || a.status === 'denied') && !isJobPaid(j.assignments),
                                     ).length === 0 &&
                                         (role === 'barn' && requestingJob !== undefined && setRequestingJob !== undefined ? (
                                             <div
@@ -348,7 +349,7 @@ const Tasks = ({
                                     {jobs
                                         .filter(
                                             (j) =>
-                                                !j.assignments.every((a) => a.paidAt) &&
+                                                !isJobPaid(j.assignments) &&
                                                 (j.assignments.length === 0 || !j.assignments.every((a) => a.status === 'canceled' || a.status === 'denied')),
                                         )
                                         .sort(
@@ -370,7 +371,7 @@ const Tasks = ({
                                                 setRequestingJob={setRequestingJob}
                                             />
                                         ))}
-                                    {jobs.filter((j) => j.assignments.every((a) => a.paidAt)).length > 0 && jobs.filter((j) => !j.assignments.every((a) => a.paidAt)).length > 0 && (
+                                    {jobs.filter((j) => isJobPaid(j.assignments)).length > 0 && jobs.filter((j) => !isJobPaid(j.assignments)).length > 0 && (
                                         <div className='h-[0.5px] bg-gray-200 rounded-full' />
                                     )}
                                     {jobs
@@ -379,7 +380,7 @@ const Tasks = ({
                                                 Math.min(...b.assignments.map((assignment) => assignment.assignmentDate.getTime())) -
                                                 Math.min(...a.assignments.map((assignment) => assignment.assignmentDate.getTime())),
                                         )
-                                        .filter((j) => j.assignments.every((a) => a.paidAt)).length > 0 && (
+                                        .filter((j) => isJobPaid(j.assignments)).length > 0 && (
                                         <>
                                             <span
                                                 onClick={() => setShowCompletedEvents((prev) => !prev)}
@@ -413,7 +414,7 @@ const Tasks = ({
                                                         exit='hidden'
                                                     >
                                                         {jobs
-                                                            .filter((j) => j.assignments.every((a) => a.paidAt))
+                                                            .filter((j) => isJobPaid(j.assignments))
                                                             .sort(
                                                                 (a, b) =>
                                                                     Math.min(...a.assignments.map((assignment) => assignment.assignmentDate.getTime())) -
@@ -548,6 +549,7 @@ const Tasks = ({
                                     handleCancelJobModal={handleCancelJobModal}
                                     setSelectedHorse={setSelectedHorse}
                                     subscriptionTier={subscriptionTier}
+                                    onOpenInvoices={() => setSelectedPage('Invoices')}
                                 />
                             </motion.div>
                         )
@@ -560,7 +562,9 @@ const Tasks = ({
                 setIsOpen={(open: boolean) => setShowDetailsModal({ open: false, show: null, onSelect: () => {} })}
                 className='bg-white p-0 w-full max-w-sm overflow-hidden rounded-[18px] primary-border-bold overflow-y-auto @container/show-details'
             >
-                {showDetailsModal.show !== null && <ViewShowDetailsModal show={showDetailsModal.show} setShowDetailsModal={setShowDetailsModal} onSelect={showDetailsModal.onSelect} />}
+                {showDetailsModal.show !== null && (
+                    <ViewShowDetailsModal show={showDetailsModal.show} setShowDetailsModal={setShowDetailsModal} onSelect={showDetailsModal.onSelect} />
+                )}
             </Modal>
 
             <Modal isOpen={!!selectedHorse} setIsOpen={() => setSelectedHorse(null)} className='max-w-xl p-0 rounded-[18px] primary-border-bold relative overflow-hidden bg-white'>
@@ -629,7 +633,7 @@ const getInvoiceInfo = (assignments: any[]) => {
             const customTotal = a.customCharges?.reduce((cAcc: number, c: any) => cAcc + c.amount, 0) || 0;
             return a.canceledAt ? acc : acc + servicesTotal + customTotal;
         }, 0),
-        horses: assignments.filter((a) => !a.canceledAt && a.services.length !== a.canceledServiceIds.length).length,
+        horses: countHorses(assignments.filter((a) => !a.canceledAt && a.services.length !== a.canceledServiceIds.length)),
         // @ts-ignore
         services: assignments.reduce((acc, a) => acc + a.services.filter((s) => !a.canceledServiceIds.includes(s.id) && !a.canceledAt).length, 0),
         clientBreakdown: assignments.reduce((acc: any, a: any) => {
@@ -898,16 +902,23 @@ const JobCard = ({
     unreadCount: number;
     setRequestingJob?: (j: Job | 'creating' | null) => void;
 }) => {
-    const completedNotPaid = !!job.invoiceSentAt && !job.assignments.every((a) => a.paidAt);
+    const completedNotPaid = !!job.invoiceSentAt && !isJobPaid(job.assignments);
 
     const reviewingJob = job.status === 'reviewing';
     const isJobPending = job.assignments.some((a) => a.status === 'pending');
     const isJobAccepted = job.assignments.length > 0 && job.assignments.every((a) => a.status === 'accepted' || a.status === 'completed');
     const isJobDenied = job.assignments.length > 0 && job.assignments.every((a) => a.status === 'denied');
     const isJobCanceled = job.assignments.length > 0 && job.assignments.every((a) => a.status === 'canceled');
-    const horsesCompleted = job.assignments
-        .filter((a) => role !== 'subcontractor' || a.subcontractor?.email === userEmail)
-        .filter((a) => !a.canceledAt && a.services.length !== a.canceledServiceIds.length && a.completedServiceIds.length === a.services.length - a.canceledServiceIds.length).length;
+    const horseCount = countHorses(
+        job.assignments
+            .filter((a) => role !== 'subcontractor' || a.subcontractor?.email === userEmail)
+            .filter((a) => !a.canceledAt && a.services.length !== a.canceledServiceIds.length),
+    );
+    const horsesCompleted = countHorses(
+        job.assignments
+            .filter((a) => role !== 'subcontractor' || a.subcontractor?.email === userEmail)
+            .filter((a) => !a.canceledAt && a.services.length !== a.canceledServiceIds.length && a.completedServiceIds.length === a.services.length - a.canceledServiceIds.length),
+    );
 
     // const handleMarkCompleted = (e: React.MouseEvent) => {
     //     e.stopPropagation();
@@ -1005,7 +1016,7 @@ const JobCard = ({
                             className={cn(
                                 'text-xs font-bold px-2 py-0.5 rounded-full border uppercase tracking-wide my-1',
                                 statusColors[
-                                    job.assignments.every((a) => a.paidAt)
+                                    isJobPaid(job.assignments)
                                         ? 'paid'
                                         : job.status === 'reviewing'
                                           ? 'reviewing'
@@ -1018,7 +1029,7 @@ const JobCard = ({
                             )}
                         >
                             {role !== 'subcontractor'
-                                ? job.assignments.every((a) => a.paidAt)
+                                ? isJobPaid(job.assignments)
                                     ? 'paid'
                                     : job.status === 'editing'
                                       ? 'drafting'
@@ -1029,7 +1040,7 @@ const JobCard = ({
                                           : isJobAccepted && horsesCompleted === 0 && job.assignments.some((a) => !a.canceledAt)
                                             ? 'all accepted'
                                             : horsesCompleted > 0
-                                              ? `${horsesCompleted}/${job.assignments.filter((a) => !a.canceledAt && (a.status === 'accepted' || a.status === 'completed') && a.services.length !== a.canceledServiceIds.length).length} horses completed`
+                                              ? `${horsesCompleted}/${countHorses(job.assignments.filter((a) => !a.canceledAt && (a.status === 'accepted' || a.status === 'completed') && a.services.length !== a.canceledServiceIds.length))} horses completed`
                                               : isJobDenied || job.assignments.every((a) => a.canceledAt || a.status === 'canceled' || a.status === 'denied')
                                                 ? 'denied'
                                                 : isJobCanceled
@@ -1037,7 +1048,7 @@ const JobCard = ({
                                                   : job.status === 'submitted'
                                                     ? 'all accepted'
                                                     : job.status
-                                : job.assignments.every((a) => a.paidAt)
+                                : isJobPaid(job.assignments)
                                   ? 'paid'
                                   : isJobDenied
                                     ? 'denied'
@@ -1045,7 +1056,7 @@ const JobCard = ({
                                       ? 'canceled'
                                       : job.assignments.filter((a) => a.subcontractor?.email === userEmail && a.subcontractorStatus === 'pending').length > 0
                                         ? `${job.assignments.filter((a) => a.subcontractor?.email === userEmail && a.subcontractorStatus === 'pending').length}/${job.assignments.filter((a) => a.subcontractor?.email === userEmail).length} horses pending`
-                                        : `${horsesCompleted}/${job.assignments.filter((a) => !a.canceledAt && a.services.length !== a.canceledServiceIds.length && a.subcontractor?.email === userEmail).length} horses completed`}
+                                        : `${horsesCompleted}/${countHorses(job.assignments.filter((a) => !a.canceledAt && a.services.length !== a.canceledServiceIds.length && a.subcontractor?.email === userEmail))} horses completed`}
                         </span>
                     </div>
                     <p className='text-gray-500 text-sm -mt-[3px]'>{role === 'barn' ? `With ${job.braider.name}` : `Barn: ${job.barn.name}`}</p>
@@ -1082,7 +1093,10 @@ const JobCard = ({
                                 (acc, a) =>
                                     acc +
                                     a.services.filter(
-                                        (s) => !a.canceledServiceIds.includes(s.id) && (a.status === 'completed' || a.status === 'accepted' || a.status === 'pending') && !a.canceledAt,
+                                        (s) =>
+                                            !a.canceledServiceIds.includes(s.id) &&
+                                            (a.status === 'completed' || a.status === 'accepted' || a.status === 'pending') &&
+                                            !a.canceledAt,
                                     ).length,
                                 0,
                             ) > 0 && (
@@ -1206,7 +1220,9 @@ const JobCard = ({
                                         .filter((s: any) => !a.canceledServiceIds.includes(s.id) && !a.canceledAt)
                                         .reduce((sAcc: number, s: any) => sAcc + s.priceUSD, 0);
                                     const customTotal = a.customCharges?.reduce((cAcc: number, c: any) => cAcc + c.amount, 0) || 0;
-                                    return a.canceledAt || !(a.status === 'accepted' || a.status === 'accepted' || a.status === 'pending') ? acc : acc + servicesTotal + customTotal;
+                                    return a.canceledAt || !(a.status === 'accepted' || a.status === 'accepted' || a.status === 'pending')
+                                        ? acc
+                                        : acc + servicesTotal + customTotal;
                                 }, 0),
                         )}
                     </span>
@@ -1222,17 +1238,7 @@ const JobCard = ({
                             : ''}
                     </span>
                     <span className='text-xs text-gray-400 font-figtree whitespace-nowrap'>
-                        {
-                            job.assignments
-                                .filter((a) => role !== 'subcontractor' || a.subcontractor?.email === userEmail)
-                                .filter((a) => !a.canceledAt && a.services.length !== a.canceledServiceIds.length).length
-                        }{' '}
-                        Horse
-                        {job.assignments
-                            .filter((a) => role !== 'subcontractor' || a.subcontractor?.email === userEmail)
-                            .filter((a) => !a.canceledAt && a.services.length !== a.canceledServiceIds.length).length !== 1
-                            ? 's'
-                            : ''}
+                        {horseCount} Horse{horseCount === 1 ? '' : 's'}
                     </span>
                 </div>
             </div>
@@ -1489,7 +1495,9 @@ export const HorseDetailView = ({ horse, onClose }: { horse: any; onClose: () =>
                         </div>
                     </div>
                     <div className='grid grid-cols-1 gap-2 @min-[425px]/horse-detail:grid-cols-2 @min-[425px]/horse-detail:gap-4'>
-                        <div className={cn('p-3 rounded-2xl border flex flex-col transition-all', genderStyles[horse.gender as keyof typeof genderStyles] || genderStyles.undefined)}>
+                        <div
+                            className={cn('p-3 rounded-2xl border flex flex-col transition-all', genderStyles[horse.gender as keyof typeof genderStyles] || genderStyles.undefined)}
+                        >
                             <span className='text-[13px] uppercase font-bold tracking-wide opacity-60'>Gender</span>
                             <span className='text-lg font-bold font-figtree capitalize truncate'>{horse.gender || 'Not Specified'}</span>
                         </div>

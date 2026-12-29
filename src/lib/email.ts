@@ -6,7 +6,7 @@ import ManeAccountConnectionRequestEmail from '@/app/emails/EmailConnectionTempl
 import ManeAccountStatusChangeEmail, { ManeAccountRequestResponseEmail } from '@/app/emails/EmailRequestResponseTemplate';
 import ManeAccountCalendarInviteEmail from '@/app/emails/EmailCalendarInviteTemplate';
 import ManeAccountJobRequestEmail from '@/app/emails/EmailJobRequestTemplate';
-import ManeAccountJobCompletedEmail from '@/app/emails/EmailJobCompletedTemplate';
+import ManeAccountInvoiceEmail, { InvoiceEmailProps } from '@/app/emails/EmailJobCompletedTemplate';
 import ManeAccountJobPaidEmail from '@/app/emails/EmailJobPaidTemplate';
 import ManeAccountNewMessageEmail from '@/app/emails/EmailNewMessageTemplate';
 import ManeAccountLimitApproachingEmail, { ManeAccountLimitEmail } from '@/app/emails/EmailLimitApproachingTemplate';
@@ -99,7 +99,7 @@ export async function sendStatusChangeEmail({
             Source: `ManeAccount <${process.env.SES_FROM_EMAIL}>`,
             Destination: { ToAddresses: send },
             Message: {
-                Subject: { Data: connection ? 'Connection Response' : 'Job Response' },
+                Subject: { Data: connection ? 'Connection Response' : message.includes(' your job request for ') ? 'Job Response' : 'Job Update' },
                 Body: { Html: { Data: html } },
             },
         });
@@ -266,71 +266,31 @@ export async function sendJobRequestEmail({
     }
 }
 
-export async function sendJobCompletedEmail({
-    to,
-    braiderName,
-    showName,
-    horseName,
-    thanksMessage,
-    isClient,
-    image,
-    paymentInformation,
-    serviceDetails,
-    horseExpenses,
-    horseDetails,
-    resend,
-}: {
-    to: string;
-    braiderName: string;
-    showName: string;
-    horseName: string;
-    thanksMessage: string;
-    isClient: boolean;
-    image?: string;
-    paymentInformation: { venmo?: string; zelle?: string };
-    serviceDetails: Record<
-        string,
-        {
-            horseName: {
-                showName: string;
-                barnName: string;
-            };
-            services: {
-                price: number;
-                name: string;
-                subCharge: boolean;
-            }[];
-            earnings: number;
-            client: any;
-        }[]
-    >[];
-    horseDetails: Record<
-        string,
-        Record<
-            string,
-            {
-                days: Date[];
-                price: number;
-            }
-        >
-    >;
-    horseExpenses?: Record<string, number>;
-    resend?: boolean;
-}) {
+const invoiceSubject = ({ kind, isClient, showName, clientName }: Pick<InvoiceEmailProps, 'kind' | 'isClient' | 'showName' | 'clientName'>) => {
+    const action = isClient ? 'BRAIDING PAYMENT REQUIRED - ' : '';
+    const show = clientName ? `${showName} (${clientName})` : showName;
+    return {
+        original: `${action}Services Completed: ${show}`,
+        updated: `UPDATED INVOICE - ${action}Services Completed: ${show}`,
+        additional: `ADDITIONAL CHARGES - ${action}${show}`,
+        reminder: `PAYMENT REMINDER - ${action}${show}`,
+        correction: `UPDATED BALANCE - Braiding Services: ${show}`,
+    }[kind];
+};
+
+export async function sendInvoiceEmail({ to, ...props }: InvoiceEmailProps & { to: string }) {
     if (!to) return { error: 'No email provided' };
     const send = [to];
     if (to.includes('braidsome')) send.push('tristan@ericmarston.com');
 
     try {
-        const html = await render(
-            ManeAccountJobCompletedEmail({ braiderName, showName, horseName, isClient, image, paymentInformation, serviceDetails, horseDetails, horseExpenses, thanksMessage, resend }),
-        );
+        const html = await render(ManeAccountInvoiceEmail(props));
 
         const command = new SendEmailCommand({
             Source: `ManeAccount <${process.env.SES_FROM_EMAIL}>`,
             Destination: { ToAddresses: send },
             Message: {
-                Subject: { Data: `${isClient ? 'BRAIDING PAYMENT REQUIRED - ' : ''}Services Completed: ${showName}` },
+                Subject: { Data: invoiceSubject(props) },
                 Body: { Html: { Data: html } },
             },
         });
@@ -338,7 +298,7 @@ export async function sendJobCompletedEmail({
         await ses.send(command);
         return { success: true };
     } catch (error) {
-        console.error('SES job completed email failed:', error);
+        console.error('SES invoice email failed:', error);
         return { success: false, error };
     }
 }
